@@ -169,7 +169,8 @@ const undeliveredComments = async (taskId) =>
   withAttachments(
     taskId,
     await db(
-      `task_comments?task_id=eq.${taskId}&author=in.(me,reviewer)&delivered_at=is.null&order=created_at&select=id,author,author_name,body,attachments`,
+      // The owner's and reviewers' words, and a requester's email replies (for_agent; support.ts).
+      `task_comments?task_id=eq.${taskId}&or=(author.in.(me,reviewer),and(author.eq.external,for_agent.is.true))&delivered_at=is.null&order=created_at&select=id,author,author_name,body,attachments`,
     ),
   );
 
@@ -225,10 +226,20 @@ async function markDelivered(comments) {
   });
 }
 
-const formatComments = (comments) =>
+// A requester's email is said to be theirs, so the session doesn't take it for the owner's instruction.
+export const formatComments = (comments) =>
   comments
-    .map((c) => (c.author === "reviewer" ? `Review from ${c.author_name ?? "the team"}: ${c.body}` : `${OWNER} on the board: ${c.body}`))
+    .map((c) =>
+      c.author === "reviewer"
+        ? `Review from ${c.author_name ?? "the team"}: ${c.body}`
+        : c.author === "external"
+          ? `${c.author_name ?? "The requester"} (the requester, not ${OWNER}) ${c.body}`
+          : `${OWNER} on the board: ${c.body}`,
+    )
     .join(" | ");
+
+// Only the owner's or a reviewer's words answer a question the session is waiting on.
+export const answersQuestion = (comments) => comments.some((c) => c.author !== "external");
 
 // ---------- Prompt + launch ----------
 
@@ -458,7 +469,7 @@ async function launch(task, { resume = false } = {}) {
   } else {
     sessionId = randomUUID();
     const [comments, activity, files] = await Promise.all([
-      db(`task_comments?task_id=eq.${task.id}&order=created_at&select=id,author,author_name,body,attachments`).then((c) => withAttachments(task.id, c)),
+      db(`task_comments?task_id=eq.${task.id}&order=created_at&select=id,author,author_name,body,attachments,for_agent`).then((c) => withAttachments(task.id, c)),
       db(`task_events?task_id=eq.${task.id}&order=created_at&select=kind,body`),
       taskAttachments(task),
     ]);
@@ -466,7 +477,7 @@ async function launch(task, { resume = false } = {}) {
       join(dir, "prompt.md"),
       taskPrompt(task, sessionId, dir, comments, activity, team, project, worktree && repo, folder, files),
     );
-    await markDelivered(comments.filter((c) => c.author === "me" || c.author === "reviewer"));
+    await markDelivered(comments.filter((c) => c.author === "me" || c.author === "reviewer" || c.for_agent));
     claudeArgs = `--session-id ${sessionId}`;
   }
 
@@ -949,7 +960,7 @@ export async function dispatch(tasks, workspaces) {
         if (!pending.length) continue;
         await typeInto(ws, formatComments(pending));
         await markDelivered(pending);
-        await patchTask(task.id, { status: "in_progress", question: null }, "&status=eq.needs_you");
+        if (answersQuestion(pending)) await patchTask(task.id, { status: "in_progress", question: null }, "&status=eq.needs_you");
         log(`delivered ${pending.length} comment(s) to waiting CC-${task.id}`);
         continue;
       }

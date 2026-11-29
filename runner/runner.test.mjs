@@ -374,3 +374,11 @@ test("the poll leaves working, waiting and review sessions alone at the default 
   await dispatch();
   for (const s of [working, asked, published]) assert.deepEqual(typedInto(s.window), []);
 });
+
+test("a requester's email reply is typed in as theirs and doesn't answer the owner's question", () => {
+  const reply = { author: "external", author_name: "Dana Client", body: "replied by email: > still broken" };
+  const typed = runner.formatComments([reply, { author: "me", body: "go ahead" }]);
+  assert.match(typed, /^Dana Client \(the requester, not .+\) replied by email: > still broken \| .+ on the board: go ahead$/);
+  assert.equal(runner.answersQuestion([reply]), false);
+  assert.equal(runner.answersQuestion([reply, { author: "reviewer", body: "Approved" }]), true);
+});

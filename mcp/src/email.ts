@@ -10,6 +10,7 @@ import Anthropic from "@anthropic-ai/sdk";
 import { betaZodOutputFormat } from "@anthropic-ai/sdk/helpers/beta/zod";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { z } from "zod";
+import { handleSupportEmail, handleSupportSent } from "./support";
 
 export type EmailEnv = Env & {
   AGENTMAIL_API_KEY: string;
@@ -18,21 +19,31 @@ export type EmailEnv = Env & {
   ALLOWED_SENDERS: string;
   ANTHROPIC_API_KEY?: string;
   OWNER_NAME?: string;
+  // Support inboxes (support.ts). The inbox may live in another AgentMail account, with its own
+  // key and webhook secret; without these the capture inbox's are used.
+  SUPPORT_AGENTMAIL_API_KEY?: string;
+  SUPPORT_WEBHOOK_SECRET?: string;
+  TYPESAFE_API_KEY?: string;
+  // Tests point these at a fake.
+  AGENTMAIL_API_URL?: string;
+  TYPESAFE_API_URL?: string;
 };
 
-type ReceivedMessage = {
+export type ReceivedMessage = {
   message_id: string;
   inbox_id: string;
+  thread_id?: string;
   from: string;
   subject?: string;
   text?: string;
   preview?: string;
   extracted_text?: string;
   timestamp: string;
+  attachments?: { attachment_id: string; filename?: string; content_type?: string; size: number; content_disposition?: string }[];
   authentication_results?: { dkim?: string; dkim_domain?: string; dmarc?: string; dmarc_domain?: string };
 };
 
-const AGENTMAIL_API = "https://api.agentmail.to/v0";
+export const AGENTMAIL_API = "https://api.agentmail.to/v0";
 // Low volume, and a ticket that misses part of the note costs far more than the tokens.
 const MODEL = "claude-opus-5-5";
 const AGENT_MENTION = /(^|[^\w])@(agent|claude)\b/i;
@@ -57,15 +68,21 @@ function ownNote(text: string) {
 export async function handleAgentMail(request: Request, env: EmailEnv, ctx: ExecutionContext): Promise<Response> {
   if (request.method !== "POST") return new Response("Method not allowed", { status: 405 });
   const body = await request.text();
-  if (!(await verifySvix(env.AGENTMAIL_WEBHOOK_SECRET, request.headers, body))) {
-    return new Response("Bad signature", { status: 401 });
-  }
+  const signed =
+    (await verifySvix(env.AGENTMAIL_WEBHOOK_SECRET, request.headers, body)) ||
+    (await verifySvix(env.SUPPORT_WEBHOOK_SECRET ?? "", request.headers, body));
+  if (!signed) return new Response("Bad signature", { status: 401 });
 
-  const event = JSON.parse(body) as { event_type: string; event_id: string; message?: ReceivedMessage };
+  const event = JSON.parse(body) as {
+    event_type: string; event_id: string; message?: ReceivedMessage;
+    send?: { inbox_id: string; thread_id: string; message_id: string };
+  };
+  // A reply left a support inbox: a person sent it from AgentMail (support.ts).
+  if (event.event_type === "message.sent" && event.send && event.send.inbox_id !== env.AGENTMAIL_INBOX) return handleSupportSent(env, event.send);
   const message = event.message;
-  if (event.event_type !== "message.received" || !message || message.inbox_id !== env.AGENTMAIL_INBOX) {
-    return new Response("Ignored");
-  }
+  if (event.event_type !== "message.received" || !message) return new Response("Ignored");
+  // Any other inbox is a support inbox if the database says so (support.ts); it answers "Ignored" otherwise.
+  if (message.inbox_id !== env.AGENTMAIL_INBOX) return handleSupportEmail(env, event.event_id, message, ctx);
 
   // AgentMail retries with the same event_id; handle each email once.
   const seenKey = `email-event:${event.event_id}`;
@@ -99,7 +116,7 @@ async function verifySvix(secret: string, headers: Headers, body: string) {
 
 // ---------- Processing ----------
 
-const senderAddress = (from: string) => (from.match(/<([^>]+)>/)?.[1] ?? from).trim().toLowerCase();
+export const senderAddress = (from: string) => (from.match(/<([^>]+)>/)?.[1] ?? from).trim().toLowerCase();
 
 /** The mail must come from an allowed address and be authenticated as that domain. */
 function trustedSender(env: EmailEnv, message: ReceivedMessage) {
