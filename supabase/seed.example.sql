@@ -24,3 +24,8 @@ update repos set hidden = true where path = '~/Developer/projects/acme/old-copy-
 
 -- Linear: which Linear teams belong to a team (see README for setting up the app).
 update teams set linear_teams = '{ENG}', linear_approvers = '{you@example.com}' where key = 'acme';
+
+-- A support inbox: mail from the client's domain becomes agent tasks in this team (see README).
+insert into support_inboxes (inbox_id, team_id, project, allowed_domains)
+  select 'support@acme.example', id, 'Support', '{acme.example}' from teams where key = 'acme'
+on conflict (inbox_id) do nothing;

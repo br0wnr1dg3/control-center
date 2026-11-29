@@ -17,3 +17,14 @@ ALLOWED_SENDERS=you@example.com
 AGENTMAIL_API_KEY=
 AGENTMAIL_WEBHOOK_SECRET=
 ANTHROPIC_API_KEY=
+
+# Support inboxes (optional; see README). Jev classifies each email.
+TYPESAFE_API_KEY=
+# SUPPORT_WEBHOOK_SECRET=        # if the support inbox has its own webhook
+# SUPPORT_AGENTMAIL_API_KEY=     # if it's in another AgentMail account
+# For mcp/test/support.test.mjs, which runs a fake AgentMail and Jev on port 8799:
+# AGENTMAIL_WEBHOOK_SECRET=whsec_bG9jYWwtc3VwcG9ydC1zZWNyZXQ=
+# AGENTMAIL_API_KEY=local-agentmail-key
+# AGENTMAIL_API_URL=http://localhost:8799
+# TYPESAFE_API_URL=http://localhost:8799
+# TYPESAFE_API_KEY=local-typesafe-key

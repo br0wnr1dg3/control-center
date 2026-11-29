@@ -58,6 +58,7 @@ So to chain stages that run themselves, approve them all up front: `add_task(rea
 | `ask_human` | Block on a question (→ `needs_you`, keeps `session_id` for resume) |
 | `answer_task` | Answer from any surface (→ `ready`, runner resumes) |
 | `add_human_task` | Agent hands a step to you as a subtask on today's list |
+| `draft_reply` | Agent saves a reply to a support email as a draft for a person to send (never sends) |
 | `plan_today` | Set today's list |
 | `list_inbox` / `mark_inbox_read` | Notifications: questions, comments, hand-offs, finished work |
 | `list_teams` / `get_team` | Teams and projects; a team's briefing, repos and project specs |
@@ -95,7 +96,34 @@ node scripts/smoke.mjs              # full OAuth + tool round-trip
 
 ## Email capture (`mcp/src/email.ts`)
 
-Forward an email to **brownridge@agentmail.to** and it becomes task(s). AgentMail posts each message to `/hooks/agentmail` (Svix signature checked with `AGENTMAIL_WEBHOOK_SECRET`). Only `ALLOWED_SENDERS` count, and only when DKIM/DMARC pass for that domain. With `ANTHROPIC_API_KEY` set, Claude Haiku 5.5 (structured output) writes proper tickets: team, project, kind, dates, split into several if needed; without it the subject and email become one plain ticket. Tickets land as **New**; "@agent" in your own note (not the forwarded text) makes agent tickets Ready. The inbox replies with the CC keys.
+Forward an email to **brownridge@agentmail.to** and it becomes task(s). AgentMail posts each message to `/hooks/agentmail` (Svix signature checked with `AGENTMAIL_WEBHOOK_SECRET`). Only `ALLOWED_SENDERS` count, and only when DKIM/DMARC pass for that domain. With `ANTHROPIC_API_KEY` set, Claude (structured output) writes proper tickets: team, project, kind, dates, split into several if needed; without it the subject and email become one plain ticket. Tickets land as **New**; "@agent" in your own note (not the forwarded text) makes agent tickets Ready. The inbox replies with the CC keys.
+
+## Support inboxes (`mcp/src/support.ts`)
+
+A client emails an AgentMail inbox of its own (say `support@client.example`) and each thread becomes one task that an agent works and answers **as a draft**. Nothing here sends email: `draft_reply` saves a reply draft in that inbox (and a row in `email_drafts`), and a person reads, edits and sends it from AgentMail.
+
+People work the inbox in AgentMail, so the decisions show there. Each message is labelled with its kind (`bug`, `question`, `other`, `no-action`), plus `urgent`, `needs-triage` or `unverified-sender` as the table below says; a later message on a thread is `follow-up`. The draft carries `needs-review` and its message gains `drafted`, then `replied` once AgentMail's `message.sent` event says a reply went, which also finishes a question or request that was waiting for that review (a bug stays open for its pull request). Subscribe the webhook to `message.sent` as well as `message.received`. The Worker's AgentMail key needs `message_read`, `message_update`, `draft_create`, `draft_read`, `draft_update` and `draft_delete`, and should be given none of `message_send`, `message_reply` or `draft_send`.
+
+The same webhook as email capture delivers the message; any inbox listed in `support_inboxes` is a support inbox. Jev ([TypeSafe](https://docs.typesafe.ai), `TYPESAFE_API_KEY`) answers four questions about the email in one request: what kind it is (bug / question / other / no action), whether it's urgent, whether it holds several issues, and which of the team's repos it is about. Code decides what follows:
+
+| The email is | Task |
+| --- | --- |
+| from an allowed sender (DKIM/DMARC passing), judged a bug, question or other at ≥ 60% | **Ready** agent task, labelled `support` + the kind (`urgent` and priority 1 if so), repo set when Jev is ≥ 60% sure of it; screenshots and files attached |
+| judged "no action" (thanks, auto-replies) at ≥ 85% | **Done**, labelled `no-action`, for the record |
+| from anyone else, or failing DKIM/DMARC | **New**, labelled `unverified-sender`: a person decides |
+| not judged confidently, or Jev is unreachable or has no key | **New**, labelled `needs-triage` |
+
+The task's description carries a playbook for its kind. A bug: triage read-only, post findings, draft the reply, then fix it in a pull request if the cause is clear and the change is small and safe (never migrations, sign-in, billing or client data). A question: answer from the code and data. Anything else: do the read-only part, hand changes to a person. The agent then hands the task back (`kind: human`, Ready) for someone to review the draft; commenting on the task sends it back to the agent, and a new `draft_reply` replaces the old draft.
+
+The thread is the task's `external_ref` (`{source: "email", id: <thread id>, inbox_id, message_id}`), so the runner tells the agent the email is someone else's words, and a later message on the thread joins the same task as a comment. From an allowed sender that comment is typed into the agent's session (`task_comments.for_agent`), and wakes a task the agent had finished; from anyone else it only shows on the board. `email_messages` records every message once with what Jev said.
+
+Setting one up:
+
+1. Add the inbox: `insert into support_inboxes (inbox_id, team_id, project, allowed_domains) select 'support@client.example', id, 'Support', '{client.example}' from teams where key = 'acme';` (`allowed_senders` for single addresses; `auto_start = false` makes every thread wait in New).
+2. Point an AgentMail webhook for that inbox (`message.received`) at `/hooks/agentmail`. If it isn't the capture inbox's webhook, put its secret in `SUPPORT_WEBHOOK_SECRET`, and if the inbox is in another AgentMail account, its key in `SUPPORT_AGENTMAIL_API_KEY`. A key that can read messages is enough: give it no send permission.
+3. `wrangler secret put TYPESAFE_API_KEY`.
+
+Tests: `node --test mcp/test/support.test.mjs` (local database, `wrangler dev` with the support lines of `.dev.vars.example`; the test runs a fake AgentMail and Jev).
 
 ## Inbound events (`mcp/src/inbound.ts`)
 

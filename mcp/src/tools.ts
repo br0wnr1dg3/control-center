@@ -2,6 +2,8 @@ import { McpServer } from "@modelcontextprotocol/server";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { z } from "zod";
 import { reviewListUrl } from "./review-list";
+import type { EmailEnv } from "./email";
+import { labelMessage, saveMailDraft } from "./support";
 import { deliverWebhooks } from "./webhooks";
 
 const kind = z.enum(["human", "agent", "either"]);
@@ -398,6 +400,59 @@ export function buildServer(env: Env) {
         .select()
         .single();
       return error ? fail(error.message) : ok(data);
+    },
+  );
+
+  server.registerTool(
+    "draft_reply",
+    {
+      description:
+        "Save a reply to the person who emailed a support inbox, on the task their email became. It is a draft only: " +
+        `it is saved in that inbox's drafts, where ${o} or the team read it, edit it and send it; nothing is sent by this tool. A new draft replaces the task's earlier one.`,
+      inputSchema: z.object({
+        id: taskId,
+        body: z.string().min(1).max(50000).describe("The whole reply as a plain-text email, greeting to sign-off. No Markdown."),
+      }),
+    },
+    async ({ id, body }) => {
+      const { data: task, error } = await db.from("tasks").select("id,external_ref,requested_by").eq("id", id).maybeSingle();
+      if (error) return fail(error.message);
+      const ref = task?.external_ref as { source?: string; id?: string; inbox_id?: string; message_id?: string } | null;
+      if (!task) return fail(`CC-${id} not found.`);
+      if (ref?.source !== "email" || !ref.id || !ref.inbox_id || !ref.message_id) return fail(`CC-${id} didn't come from a support email, so there is nobody to reply to.`);
+
+      const { data: live } = await db.from("email_drafts").select("agentmail_draft_id,in_reply_to").eq("task_id", id).eq("status", "draft").maybeSingle();
+      // The draft people review is the one in the inbox, so without it there is nothing to hand over.
+      let mailDraft: string;
+      try {
+        mailDraft = await saveMailDraft(env as unknown as EmailEnv, {
+          inboxId: ref.inbox_id,
+          inReplyTo: ref.message_id,
+          body,
+          previous: live?.agentmail_draft_id ? { id: live.agentmail_draft_id, inReplyTo: live.in_reply_to } : null,
+        });
+      } catch (err) {
+        return fail(`The draft couldn't be saved in the inbox, so nothing was recorded: ${(err as Error).message}`);
+      }
+      await labelMessage(env as unknown as EmailEnv, ref.inbox_id, ref.message_id, ["drafted"]);
+
+      // The unique index allows one live draft per task: retire the old one first.
+      await db.from("email_drafts").update({ status: "superseded" }).eq("task_id", id).eq("status", "draft");
+      const { data: draft, error: saveError } = await db
+        .from("email_drafts")
+        .insert({ task_id: id, inbox_id: ref.inbox_id, thread_id: ref.id, in_reply_to: ref.message_id, body, agentmail_draft_id: mailDraft })
+        .select("id,created_at")
+        .single();
+      if (saveError) return fail(saveError.message);
+
+      const to = (task.requested_by as { name?: string; email?: string } | null) ?? {};
+      const quoted = body.split("\n").map((line) => `> ${line}`).join("\n");
+      await db.from("task_comments").insert({
+        task_id: id,
+        author: "agent",
+        body: `**Draft reply to ${to.name ?? to.email ?? "the requester"}** (not sent: it is in the inbox's drafts to review and send)\n\n${quoted}`,
+      });
+      return ok({ draft: draft.id, task: `CC-${id}`, status: "saved as a draft in the inbox, not sent", to: to.email ?? null });
     },
   );
 
