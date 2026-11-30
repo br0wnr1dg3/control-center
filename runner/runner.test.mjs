@@ -3,6 +3,7 @@
 //   CC_SUPABASE_URL=http://127.0.0.1:57721 CC_SERVICE_KEY=<demo key> node --test runner/runner.test.mjs
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -381,4 +382,40 @@ test("a requester's email reply is typed in as theirs and doesn't answer the own
   assert.match(typed, /^Dana Client \(the requester, not .+\) replied by email: > still broken \| .+ on the board: go ahead$/);
   assert.equal(runner.answersQuestion([reply]), false);
   assert.equal(runner.answersQuestion([reply, { author: "reviewer", body: "Approved" }]), true);
+});
+
+// Runs the sign-in lines a session's script starts with, against a fake Keychain and a fake infisical
+// whose token names the client id it was given.
+function signIn(teamKey, keychain) {
+  const bin = mkdtempSync(join(tmpdir(), "cc-secrets-test-"));
+  writeFileSync(
+    join(bin, "security"),
+    `#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = "-s" ] && name="$2"; shift; done\ncase "$name" in\n${Object.entries(keychain)
+      .map(([name, value]) => `  ${JSON.stringify(name)}) echo ${JSON.stringify(value)};;\n`)
+      .join("")}  *) exit 44;;\nesac\n`,
+  );
+  writeFileSync(join(bin, "infisical"), `#!/bin/sh\necho "a.$INFISICAL_UNIVERSAL_AUTH_CLIENT_ID.z"\n`);
+  for (const f of ["security", "infisical"]) chmodSync(join(bin, f), 0o755);
+  try {
+    return execFileSync("/bin/zsh", ["-c", `${runner.machineSecretsLogin(teamKey)}\nprint -n -- "$INFISICAL_TOKEN"`], {
+      env: { PATH: `${bin}:/usr/bin:/bin` },
+      encoding: "utf8",
+    });
+  } finally {
+    rmSync(bin, { recursive: true });
+  }
+}
+
+test("a session signs in with its team's Infisical identity, else the machine's", () => {
+  const plain = { "infisical client id": "shared", "infisical client secret": "s" };
+  const both = { ...plain, "infisical client id acme": "acme-id", "infisical client secret acme": "s" };
+  assert.equal(signIn("acme", both), "a.acme-id.z");
+  assert.equal(signIn("other", both), "a.shared.z");
+  assert.equal(signIn(undefined, both), "a.shared.z");
+  assert.equal(signIn("acme", plain), "a.shared.z");
+  assert.equal(signIn("acme", {}), "");
+  // A team's pair that is only half there isn't used.
+  assert.equal(signIn("acme", { ...plain, "infisical client id acme": "acme-id" }), "a.shared.z");
+  // A key that isn't a plain slug never reaches the script.
+  assert.doesNotMatch(runner.machineSecretsLogin('x"; touch /tmp/pwned; "'), /pwned/);
 });
