@@ -264,7 +264,15 @@ export async function classify(
 
 // ---------- The task ----------
 
-const REPLY_RULES = `Reply only with \`draft_reply\` on this task. It saves a draft in the support inbox that a person reads, edits and sends from there; you never send email and never contact the requester any other way. Write the draft as a plain-text email from the team: answer what they asked in their terms, short, no internal detail (file paths, branch names, secrets, other clients' data), and no promise of a date. If you need something from them to go further, ask for exactly that in the draft. Where you aren't sure of something, leave it out of the draft and tell the reviewer in a comment instead.`;
+const REPLY_RULES = `Reply only with \`draft_reply\` on this task. It saves a draft in the support inbox that a person reads, edits and sends from there; you never send email and never contact the requester any other way. Write the draft as a plain-text email from the team, in their terms, with no internal detail (file paths, branch names, secrets, other clients' data) and no promise of a date. Where you aren't sure of something, leave it out of the draft and tell the reviewer in a comment instead.
+
+Keep it brief: these are busy people reading between other things, and the full findings are in your comment, not the email.
+- Open with the answer or the outcome in one or two sentences. No thanks for writing in, no restating their question, no account of how you looked into it.
+- Two or more findings, steps or questions go in a list, one short line each, each line starting with "- " (numbered if order matters). A single point stays a sentence.
+- Say only what changes what the reader knows or does. Leave out evidence they didn't ask for and anything that's merely reassuring.
+- If you need something from someone, put it last, addressed to that person by name, as one specific ask.
+- Aim for under 120 words. Go longer only when leaving something out would mislead them.
+- The draft goes to everyone on the thread, so write it for all of them.`;
 
 const PLAYBOOK: Record<Exclude<Category, "no_action">, string> = {
   bug: `**Bug report.** Do these in order:

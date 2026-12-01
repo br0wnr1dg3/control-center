@@ -411,7 +411,7 @@ export function buildServer(env: Env) {
         `it is saved in that inbox's drafts, where ${o} or the team read it, edit it and send it; nothing is sent by this tool. A new draft replaces the task's earlier one.`,
       inputSchema: z.object({
         id: taskId,
-        body: z.string().min(1).max(50000).describe("The whole reply as a plain-text email, greeting to sign-off. No Markdown."),
+        body: z.string().min(1).max(50000).describe("The whole reply as a plain-text email, greeting to sign-off. Brief: the answer first, then short \"- \" lines when there are several points, usually under 120 words. No Markdown beyond those list lines."),
       }),
     },
     async ({ id, body }) => {
