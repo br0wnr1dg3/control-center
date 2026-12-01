@@ -29,7 +29,7 @@ const CLIENT = "client.example";
 let team, fake;
 const jevCalls = [];
 // What the Worker did in AgentMail: label changes per message, drafts by id, and anything it tried to send.
-const mail = { labels: new Map(), drafts: new Map(), sends: [] };
+const mail = { labels: new Map(), drafts: new Map(), sends: [], messages: new Map() };
 
 const ok = ({ data, error }) => {
   assert.equal(error, null, error?.message);
@@ -89,6 +89,8 @@ function startFake() {
       return send(200, { draft_id: draft[1] });
     }
     if (draft && req.method === "DELETE") return send(mail.drafts.delete(draft[1]) ? 200 : 404, {});
+    const stored = req.method === "GET" && req.url.match(/\/messages\/([^/]+)$/);
+    if (stored && mail.messages.has(decodeURIComponent(stored[1]))) return send(200, mail.messages.get(decodeURIComponent(stored[1])));
     const labelled = req.method === "PATCH" && req.url.match(/\/messages\/([^/]+)$/);
     if (labelled) {
       const id = decodeURIComponent(labelled[1]);
@@ -409,4 +411,20 @@ test("a reply sent from AgentMail marks the draft sent and finishes a question w
   assert.deepEqual({ status: draft.status, id: draft.sent_message_id }, { status: "sent", id: "<sent-1@example.test>" });
   assert.equal(ok(await db.from("tasks").select("status").eq("id", task.id).single()).status, "done");
   assert.deepEqual(await labelsOf(msg, ["replied"]), ["question", "replied"]);
+});
+
+test("a draft answers the sender and copies in everyone else on the message, but not the inbox", async () => {
+  const { task, msg } = await send({});
+  mail.messages.set(msg.message_id, {
+    ...msg,
+    to: ["Julie Example <julie@client.example>"],
+    cc: ["Jerry Vendor <jerry@vendor.example>", `Tech Support <${INBOX.toUpperCase()}>`, "julie@client.example", msg.from],
+  });
+  const res = await tool("draft_reply", { id: task.id, body: "Hi all,\n\nFound it.\n\nThanks" });
+  assert.equal(res.isError, false, res.text);
+  const [row] = ok(await db.from("email_drafts").select("agentmail_draft_id").eq("task_id", task.id).eq("status", "draft"));
+  const draft = mail.drafts.get(row.agentmail_draft_id);
+  assert.deepEqual(draft.to, [msg.from]);
+  assert.deepEqual(draft.cc, ["Julie Example <julie@client.example>", "Jerry Vendor <jerry@vendor.example>"]);
+  assert.deepEqual(mail.sends, []);
 });

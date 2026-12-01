@@ -459,12 +459,38 @@ export async function saveMailDraft(
   const res = await fetch(drafts, {
     method: "POST",
     headers,
-    body: JSON.stringify({ in_reply_to: o.inReplyTo, text: o.body, labels: ["needs-review"] }),
+    body: JSON.stringify({ in_reply_to: o.inReplyTo, text: o.body, labels: ["needs-review"], ...(await replyAll(env, o.inboxId, o.inReplyTo)) }),
   });
   if (!res.ok) throw new Error(`AgentMail ${res.status}: ${(await res.text()).slice(0, 300)}`);
   const { draft_id } = (await res.json()) as { draft_id?: string };
   if (!draft_id) throw new Error("AgentMail returned no draft_id");
   return draft_id;
+}
+
+/**
+ * Who a reply to this message goes to: its sender, with everyone else it was addressed to copied in.
+ * AgentMail's own default for a draft is the sender alone, which drops the people a requester looped
+ * in. The person sending checks the list, as they check the text. If the message can't be read the
+ * draft keeps AgentMail's default.
+ */
+async function replyAll(env: EmailEnv, inboxId: string, messageId: string): Promise<{ to?: string[]; cc?: string[] }> {
+  try {
+    const url = `${agentMail(env)}/inboxes/${encodeURIComponent(inboxId)}/messages/${encodeURIComponent(messageId)}`;
+    const res = await fetch(url, { headers: { Authorization: `Bearer ${apiKey(env)}` } });
+    if (!res.ok) return {};
+    const m = (await res.json()) as { from?: string; reply_to?: string | string[]; to?: string[]; cc?: string[] };
+    const to = [m.reply_to ?? []].flat().filter(Boolean);
+    if (!to.length && m.from) to.push(m.from);
+    if (!to.length) return {};
+    const seen = new Set([inboxId.toLowerCase(), ...to.map(senderAddress)]);
+    const cc = [...(m.to ?? []), ...(m.cc ?? [])].filter((a) => {
+      const address = senderAddress(a);
+      return address.includes("@") && !seen.has(address) && Boolean(seen.add(address));
+    });
+    return cc.length ? { to, cc } : { to };
+  } catch {
+    return {};
+  }
 }
 
 /** The webhook leaves bodies out when they're large; the stored message always has them. */
