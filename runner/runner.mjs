@@ -506,6 +506,7 @@ export CC_TASK_ID=${task.id}
 export CC_OWNER_NAME=${JSON.stringify(OWNER)}
 export PATH=${JSON.stringify(join(dirname(fileURLToPath(import.meta.url)), "bin"))}:$PATH
 ${machineSecretsLogin(team?.key)}
+cc-restore-pack ${task.id} ${shellQuote(worktree ?? "")} ${shellQuote(dir)}
 exec claude "$(cat ${JSON.stringify(join(dir, "prompt.md"))})" ${claudeArgs}${worktreeArgs} --name ${shellQuote(workspaceTitle(task))} \\
   --remote-control ${shellQuote(workspaceTitle(task))} --settings ${JSON.stringify(settings)} \\
   --dangerously-skip-permissions

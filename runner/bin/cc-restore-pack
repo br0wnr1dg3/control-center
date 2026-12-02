@@ -1,0 +1,44 @@
+#!/bin/zsh
+# cc-restore-pack <task id> <worktree> <task dir>
+# Run by the runner just before a session starts. If the task's repo has `flixr.py pack restore` and the
+# team's storage holds a folder for this task (cc<id>-...), download what is missing here, then say so
+# at the end of the task's prompt. Never stops the session from starting, never overwrites local files.
+id=$1; worktree=$2; dir=$3
+[[ "$id" == <-> && -n "$worktree" && -d "$dir" ]] || exit 0
+tool=
+# A resumed task's worktree can be older than the command, so fall back to the repo's main checkout.
+for checkout in "$worktree" "${worktree%%/.claude/worktrees/*}"; do
+  if grep -qs '"restore"' "$checkout/scripts/flixr.py"; then tool="$checkout/scripts/flixr.py"; break; fi
+done
+[[ -n "$tool" ]] || exit 0
+limit=${CC_RESTORE_MINUTES:-45}
+report="$dir/pack-restore.json"; errors="$dir/pack-restore.err"
+print "Checking storage for this job's edit files..."
+python3 "$tool" pack restore "cc$id" >"$report" 2>"$errors" </dev/null &
+job=$!
+# Something must keep changing on screen: a still screen reads as a stalled session.
+start=$SECONDS
+while kill -0 $job 2>/dev/null; do
+  if (( SECONDS - start > limit * 60 )); then
+    pkill -TERM -P $job 2>/dev/null; kill -TERM $job 2>/dev/null
+    print "stopped after $limit minutes" >>"$errors"
+    break
+  fi
+  sleep 1
+  (( (SECONDS - start) % 10 )) || print "  still downloading or checking ($(( SECONDS - start ))s)"
+done
+wait $job; code=$?
+if (( code == 0 )); then
+  print "Edit files are ready."
+  print -r -- "
+
+Edit files: the runner ran \`flixr.py pack restore cc$id\` before this session started, so the job's pack is on this machine. Read its report, $report, before editing, and deal with what it lists (camera footage, missing toolkit paths, Python setup, files kept because they differ)." >>"$dir/prompt.md"
+elif grep -qs "No pack cc$id on R2" "$errors"; then
+  rm -f "$report" "$errors" # nothing stored for this task: the usual case for a new job
+else
+  print "Could not restore the edit files; see $errors"
+  print -r -- "
+
+Edit files: the runner could not bring this job's pack back from storage (see $errors). If the pack is not on this machine, run \`python3 $tool pack restore cc$id\` and fix that first. Do not rebuild the edit from scratch." >>"$dir/prompt.md"
+fi
+exit 0
