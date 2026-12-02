@@ -10,7 +10,7 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { appendFileSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { appendFileSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { mkdir, writeFile, chmod } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -44,6 +44,9 @@ const CONFIG = {
   stallNudges: Number(process.env.CC_STALL_NUDGES ?? 3),
   stallReplyMinutes: Number(process.env.CC_STALL_REPLY_MINUTES ?? 3),
   cleanupEveryMinutes: Number(process.env.CC_CLEANUP_MINUTES ?? 10),
+  // Days a task must have gone unchanged before a cc-<id> worktree tasks.worktree doesn't account for
+  // is checked for removal, so one a session is about to record or pick up again is left alone.
+  orphanDays: Number(process.env.CC_ORPHAN_DAYS ?? 3),
   repoSyncMinutes: Number(process.env.CC_REPO_SYNC_MINUTES ?? 10),
   updateMinutes: Number(process.env.CC_UPDATE_MINUTES ?? 10),
 };
@@ -641,20 +644,31 @@ const tryGit = (cwd, ...args) => git(cwd, ...args).catch(() => null);
 // branch either adds nothing or its PR is merged with everything pushed. One step at a time, `branch -d`
 // (never -D), so git refuses anything unmerged. Otherwise leave it and say why, once.
 export async function cleanupWorktree(task) {
-  const wt = task.worktree;
-  if (!existsSync(wt)) {
-    await patchTask(task.id, { worktree: null });
-    return;
+  if (!existsSync(task.worktree)) {
+    await forgetWorktree(task.id, task.worktree);
+    return false;
   }
-  const repo = wt.split("/.claude/worktrees/")[0];
+  return removeWorktree(task, task.worktree);
+}
+
+// tasks.worktree holds one path, and a session that moved on to a second repo recorded that one, so
+// it's only cleared when it names the worktree that went.
+const forgetWorktree = (id, wt) => patchTask(id, { worktree: null }, `&worktree=eq.${encodeURIComponent(wt)}`);
+
+// cleanupWorktree's checks and removal for one worktree of a task, recorded or found on disk. True
+// when it was removed.
+export async function removeWorktree(task, wt, repo = wt.split("/.claude/worktrees/")[0]) {
   const keep = async (reason) => {
     const body = `worktree kept: ${reason} (${wt})`;
     const seen = await db(`task_events?task_id=eq.${task.id}&kind=eq.note&body=eq.${encodeURIComponent(body)}&select=id`);
     if (!seen.length) await addEvent(task.id, "note", body);
+    return false;
   };
 
   if (await git(wt, "status", "--porcelain")) return keep("uncommitted changes");
   const branch = await git(wt, "rev-parse", "--abbrev-ref", "HEAD");
+  // Commits on a detached HEAD belong to no branch, so nothing below could vouch for them.
+  if (branch === "HEAD") return keep("detached HEAD");
   await tryGit(repo, "fetch", "--quiet", "origin");
   const [row] = await db(`repos?path=eq.${encodeURIComponent(repo.replace(homedir(), "~"))}&select=base_branch,team_id`);
   const [team] = row ? await db(`teams?id=eq.${row.team_id}&select=base_branch`) : [];
@@ -674,13 +688,14 @@ export async function cleanupWorktree(task) {
   await git(repo, "worktree", "remove", wt);
   const deleted = await tryGit(repo, "branch", "-d", branch);
   await tryGit(repo, "worktree", "prune");
-  await patchTask(task.id, { worktree: null });
+  await forgetWorktree(task.id, wt);
   await addEvent(
     task.id,
     "note",
     `runner removed worktree ${wt}${deleted === null ? `; kept branch ${branch} because git branch -d refused (e.g. squash-merged), delete it yourself if you're sure` : ` and branch ${branch}`}`,
   );
-  log(`cleaned up worktree for CC-${task.id}`);
+  log(`cleaned up worktree ${wt} for CC-${task.id}`);
+  return true;
 }
 
 // ---------- Repo inventory ----------
@@ -748,12 +763,82 @@ async function cleanupWorktrees(workspaces) {
   if (Date.now() - lastCleanup < CONFIG.cleanupEveryMinutes * 60000) return;
   lastCleanup = Date.now();
   const tasks = await db("tasks?worktree=not.is.null&status=in.(done,cancelled)&select=id,worktree");
+  const tried = new Set();
   for (const task of tasks) {
     if (workspaces.has(task.id)) continue; // window still open
+    tried.add(task.worktree);
     try {
       await cleanupWorktree(task);
     } catch (err) {
       log(`cleanup CC-${task.id}:`, err.message);
+    }
+  }
+  await sweepOrphanWorktrees(workspaces, { skip: tried }).catch((err) => log("orphan sweep:", err.message));
+}
+
+const ORPHAN = /\/\.claude\/worktrees\/cc-(\d+)$/;
+const realPath = (p) => {
+  try {
+    return realpathSync(p);
+  } catch {
+    return null;
+  }
+};
+
+// Entries of `git worktree list --porcelain`, the main checkout first.
+export const parseWorktrees = (porcelain) =>
+  porcelain
+    .split(/\n\n+/)
+    .map((block) => block.split("\n"))
+    .filter((lines) => lines[0]?.startsWith("worktree "))
+    .map((lines) => ({
+      path: lines[0].slice("worktree ".length),
+      locked: lines.some((l) => l === "locked" || l.startsWith("locked ")),
+      prunable: lines.some((l) => l === "prunable" || l.startsWith("prunable ")),
+    }));
+
+// The repo inventory, plus any repo a task has recorded a worktree in (a configured repo can sit
+// outside the team folders), as real paths on this machine.
+async function knownRepos() {
+  const [inventory, recorded] = await Promise.all([db("repos?select=path"), db("tasks?worktree=not.is.null&select=worktree")]);
+  const paths = [...inventory.map((r) => expandHome(r.path)), ...recorded.map((t) => t.worktree.split("/.claude/worktrees/")[0])];
+  return [...new Set(paths.filter((p) => existsSync(join(p, ".git"))).map(realPath).filter(Boolean))];
+}
+
+// tasks.worktree misses worktrees: a task that finished in another status (a "Review and merge PR"
+// task worked to the end but left ready), the first repo of a session that recorded a second, and
+// worktrees a session in a team folder made itself. So look on disk too: every cc-<id> worktree under
+// a known repo's .claude/worktrees whose task has no window here, isn't being worked on or waiting on
+// the owner, and hasn't changed for CC_ORPHAN_DAYS gets the same checks as a finished task's.
+export async function sweepOrphanWorktrees(workspaces, { repos, skip = new Set(), orphanDays = CONFIG.orphanDays, now = Date.now() } = {}) {
+  repos ??= await knownRepos();
+  const found = [];
+  for (const repo of repos) {
+    const list = await tryGit(repo, "worktree", "list", "--porcelain");
+    if (!list) continue;
+    // The first entry is the main checkout, never a candidate.
+    for (const wt of parseWorktrees(list).slice(1)) {
+      const id = wt.path.match(ORPHAN)?.[1];
+      if (!id || wt.locked || wt.prunable || skip.has(wt.path)) continue;
+      const real = realPath(wt.path);
+      if (!real || !real.startsWith(`${realPath(repo)}/.claude/worktrees/`)) continue;
+      found.push({ id: Number(id), path: wt.path, repo });
+    }
+  }
+  if (!found.length) return;
+
+  const rows = await db(`tasks?id=in.(${[...new Set(found.map((f) => f.id))].join(",")})&select=id,status,updated_at,worktree`);
+  const byId = new Map(rows.map((t) => [t.id, t]));
+  const cutoff = now - orphanDays * 86400000;
+  for (const { id, path, repo } of found) {
+    const task = byId.get(id);
+    // No task to check against or to note a kept worktree on (deleted, or not this board's).
+    if (!task || workspaces.has(id) || ["in_progress", "needs_you"].includes(task.status)) continue;
+    if (Date.parse(task.updated_at) > cutoff) continue;
+    try {
+      await removeWorktree(task, path, repo);
+    } catch (err) {
+      log(`orphan sweep CC-${id} ${path}:`, err.message);
     }
   }
 }
