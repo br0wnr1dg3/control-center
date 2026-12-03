@@ -18,7 +18,7 @@ function setup(body, { inMain = false } = {}) {
   for (const d of [worktree, dir, scripts]) mkdirSync(d, { recursive: true });
   writeFileSync(join(dir, "prompt.md"), "the job");
   if (body) writeFileSync(join(scripts, "flixr.py"), `import sys, time\nCOMMANDS = ["restore"]\n${body}\n`);
-  const go = (id = "7", env = {}) => execFileSync(BIN, [id, worktree, dir], { encoding: "utf8", env: { ...process.env, ...env } });
+  const go = (id = "7", env = {}, names = []) => execFileSync(BIN, [id, worktree, dir, ...names], { encoding: "utf8", env: { ...process.env, ...env } });
   return { go, dir, prompt: () => readFileSync(join(dir, "prompt.md"), "utf8") };
 }
 
@@ -60,4 +60,11 @@ test("an id that is not a number does nothing", () => {
   const t = setup('print("{}")');
   t.go("7; true");
   assert.equal(t.prompt(), "the job");
+});
+
+test("a linked pack with another name is restored too", () => {
+  const t = setup('sys.exit("No pack cc7 on R2") if sys.argv[3] == "cc7" else print("{}")');
+  t.go("7", {}, ["brush-test", "cc7-own"]);
+  assert.match(t.prompt(), /pack restore brush-test/);
+  assert.doesNotMatch(t.prompt(), /cc7-own/);
 });

@@ -84,7 +84,7 @@ const decide = (review, status) => db(`reviews?id=eq.${review.id}`, { method: "P
 const tasks = () => db(`tasks?team_id=eq.${team.id}&kind=eq.agent&status=in.(ready,in_progress,needs_you)&select=*,waiting_on,awaiting_review&order=sort_order,id`);
 const statusOf = async (t) => (await db(`tasks?id=eq.${t.id}&select=status`))[0].status;
 const awaiting = async (t) => (await db(`tasks?id=eq.${t.id}&select=awaiting_review`))[0].awaiting_review;
-const dispatch = async () => runner.dispatch(await tasks(), workspacesOf());
+const dispatch = async (free = 500) => runner.dispatch(await tasks(), workspacesOf(), free);
 
 before(async () => {
   process.env.CC_CMUX = fake;
@@ -463,4 +463,55 @@ test("taskTab: CC-36 is not CC-362, and a lone tab needs no name", () => {
   const tree = (...titles) => ({ windows: [{ workspaces: [{ ref: "workspace:1", title: "CC-36 x", panes: [{ surfaces: titles.map((title, i) => ({ ref: `surface:${i}`, type: "terminal", title })) }] }] }] });
   assert.deepEqual(runner.taskTab(tree("CC-362 x", "chat"), "workspace:1"), { surface: null, shared: true });
   assert.deepEqual(runner.taskTab(tree("zsh"), "workspace:1"), { surface: "surface:0", shared: false });
+});
+
+// ---------- Capacity ----------
+
+const flow = (round = 1) => ({ external_ref: { source: "flow", id: `flow-${stamp}-${++counter}/r${round}` } });
+const starts = async (t) => (await statusOf(t)) === "in_progress";
+
+test("low disk holds new edits but not fixes; lower still holds everything", async () => {
+  const fresh = await task(flow()), fix = await task(flow(2));
+  await dispatch(50);
+  assert.deepEqual([await starts(fresh), await starts(fix)], [false, false]);
+  await dispatch(80);
+  assert.deepEqual([await starts(fresh), await starts(fix)], [false, true]);
+});
+
+test("holdReason: twenty unreviewed cuts hold new edits only", () => {
+  const room = { free: 500, unreviewed: 20 };
+  assert.match(runner.holdReason(flow(), room), /waiting for review/);
+  for (const t of [flow(2), { ...flow(), session_id: "x" }, {}]) assert.equal(runner.holdReason(t, room), null);
+  assert.equal(runner.holdReason(flow(), { free: 500, unreviewed: 19 }), null);
+});
+
+test("a parked cut stays in progress, and its decision queues it", async () => {
+  const t = await session(flow());
+  await publish(t);
+  await runner.parkWaiting(await tasks(), workspacesOf(), 0.0001); // first look: starts the clock
+  await idle();
+  await runner.parkWaiting(await tasks(), workspacesOf(), 0.0001);
+  assert.ok(calls().some(([c]) => c === "close-workspace"));
+  windows = []; show();
+  await dispatch();
+  assert.equal(await statusOf(t), "in_progress");
+  await say(t);
+  await dispatch();
+  assert.equal(await statusOf(t), "ready");
+  await dispatch();
+  assert.equal(await statusOf(t), "in_progress");
+  assert.equal(calls().filter(([c, ...a]) => c === "new-workspace" && a.includes("--command")).length, 1); // not the spare "Runner home"
+});
+
+test("parking leaves other work, and cuts with an unread comment, alone", async () => {
+  const plain = await session();
+  const edit = await session(flow());
+  await publish(plain); await publish(edit); await say(edit);
+  for (let i = 0; i < 2; i++) { await runner.parkWaiting(await tasks(), workspacesOf(), 0.0001); await idle(); }
+  assert.ok(!calls().some(([c]) => c.startsWith("close-")));
+});
+
+test("packNames takes only plain folder names", () => {
+  const links = [{ url: "file:///U/a/flixr-packs/zyg/brush-test-45s/deliver" }, { url: "file:///x/flixr-packs/zyg/a;b" }, { url: "https://x.y" }];
+  assert.deepEqual(runner.packNames({ links }), ["brush-test-45s"]);
 });

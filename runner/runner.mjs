@@ -10,7 +10,7 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { appendFileSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { appendFileSync, readdirSync, readFileSync, realpathSync, statfsSync, statSync } from "node:fs";
 import { mkdir, writeFile, chmod } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -43,6 +43,14 @@ const CONFIG = {
   stallMinutes: Number(process.env.CC_STALL_MINUTES ?? 15),
   stallNudges: Number(process.env.CC_STALL_NUDGES ?? 3),
   stallReplyMinutes: Number(process.env.CC_STALL_REPLY_MINUTES ?? 3),
+  // Edits from Flow. Below startFreeGb no new one starts; below resumeFreeGb nothing starts at all. A cut
+  // that has waited parkMinutes for its review has its session closed (its files can then leave this
+  // disk); the decision brings it back. With maxUnreviewed cuts waiting, no new edit starts. 0 turns
+  // any of these off.
+  startFreeGb: Number(process.env.CC_START_FREE_GB ?? 100),
+  resumeFreeGb: Number(process.env.CC_RESUME_FREE_GB ?? 60),
+  parkMinutes: Number(process.env.CC_PARK_MINUTES ?? 120),
+  maxUnreviewed: Number(process.env.CC_MAX_UNREVIEWED ?? 20),
   cleanupEveryMinutes: Number(process.env.CC_CLEANUP_MINUTES ?? 10),
   // Days a task must have gone unchanged before a cc-<id> worktree tasks.worktree doesn't account for
   // is checked for removal, so one a session is about to record or pick up again is left alone.
@@ -454,6 +462,13 @@ How to work:
   return lines.filter(Boolean).join("\n");
 }
 
+// Edit folders a task links to (file://.../flixr-packs/<client>/<pack>...). Plain slugs only: they go in a shell script.
+export const packNames = (task) =>
+  [...new Set((task.links ?? []).map((l) => /\/flixr-packs\/[a-z0-9-]+\/([a-z0-9][a-z0-9-]{1,79})(?:\/|$)/.exec(l.url ?? "")?.[1]).filter(Boolean))];
+
+const storageNote = (worktree) =>
+  `\n\nThis session was closed while it waited, and its edit files may have been moved to storage. If your pack, or part of it, is missing, run \`python3 ${worktree.split("/.claude/worktrees/")[0]}/scripts/flixr.py pack restore <pack folder name>\` before anything else. Do not rebuild from scratch.`;
+
 async function launch(task, { resume = false } = {}) {
   const dir = join(TASKS_DIR, String(task.id));
   await mkdir(dir, { recursive: true });
@@ -493,7 +508,7 @@ async function launch(task, { resume = false } = {}) {
   let claudeArgs;
   if (resume && sessionId) {
     const pending = await undeliveredComments(task.id);
-    await writeFile(join(dir, "prompt.md"), pending.length ? formatComments(pending) : "Continue the task from where you left off.");
+    await writeFile(join(dir, "prompt.md"), (pending.length ? formatComments(pending) : "Continue the task from where you left off.") + (isEdit(task) && repo ? storageNote(task.worktree ?? repo.path) : ""));
     await markDelivered(pending);
     claudeArgs = `--resume ${sessionId}`;
     cwd = existing ?? teamDir ?? dir;
@@ -524,7 +539,7 @@ export CC_TASK_ID=${task.id}
 export CC_OWNER_NAME=${JSON.stringify(OWNER)}
 export PATH=${JSON.stringify(join(dirname(fileURLToPath(import.meta.url)), "bin"))}:$PATH
 ${machineSecretsLogin(team?.key)}
-cc-restore-pack ${task.id} ${shellQuote(worktree ?? "")} ${shellQuote(dir)}
+cc-restore-pack ${task.id} ${shellQuote(worktree ?? "")} ${shellQuote(dir)}${packNames(task).map((n) => ` ${n}`).join("")}
 exec claude "$(cat ${JSON.stringify(join(dir, "prompt.md"))})" ${claudeArgs}${worktreeArgs} --name ${shellQuote(workspaceTitle(task))} \\
   --remote-control ${shellQuote(workspaceTitle(task))} --settings ${JSON.stringify(settings)} \\
   --dangerously-skip-permissions
@@ -615,6 +630,22 @@ async function quietMinutes(workspace) {
   return 0;
 }
 
+async function closeWindow(task, workspace) {
+  // Someone else's tabs share the window: close only the session's own.
+  const { surface, shared } = await findTab(workspace);
+  if (shared) {
+    if (!surface) throw new Error(`can't tell which tab of ${workspace} is the session's`);
+    await cmux("close-surface", "--workspace", workspace, "--surface", surface);
+    // The window is theirs now; without the task's name the runner leaves it alone.
+    await cmux("rename-workspace", "--workspace", workspace, `Kept open (was CC-${task.id})`);
+  } else {
+    await keepCmuxOpen(workspace);
+    // --force because cmux refuses to close a window with a running process, which an idle claude is.
+    await cmux("close-workspace", "--workspace", workspace, "--force");
+  }
+  screens.delete(workspace);
+}
+
 async function closeOne(task, workspace) {
   let since = task.completed_at ?? task.updated_at;
   if (task.status === "done") {
@@ -646,19 +677,7 @@ async function closeOne(task, workspace) {
     const quiet = await quietMinutes(workspace);
     if (minutesSince(since) < CONFIG.closeAfterMinutes || quiet < CONFIG.closeAfterMinutes) return;
   }
-  // Someone else's tabs share the window: close only the session's own.
-  const { surface, shared } = await findTab(workspace);
-  if (shared) {
-    if (!surface) throw new Error(`can't tell which tab of ${workspace} is the session's`);
-    await cmux("close-surface", "--workspace", workspace, "--surface", surface);
-    // The window is theirs now; without the task's name the runner leaves it alone.
-    await cmux("rename-workspace", "--workspace", workspace, `Kept open (was CC-${task.id})`);
-  } else {
-    await keepCmuxOpen(workspace);
-    // --force because cmux refuses to close a window with a running process, which an idle claude is.
-    await cmux("close-workspace", "--workspace", workspace, "--force");
-  }
-  screens.delete(workspace);
+  await closeWindow(task, workspace);
   await addEvent(task.id, "status", "runner closed the session window");
   log(`closed CC-${task.id} (${task.status})`);
 }
@@ -1030,7 +1049,52 @@ export function slotsInUse(tasks, workspaces, waiting, maxWaiting = CONFIG.maxWa
   return live.length - free;
 }
 
+// ---------- Capacity for edits ----------
+
+export const isEdit = (task) => task.external_ref?.source === "flow";
+// A first cut nobody has started: not a resumed session, and not a later round (".../r2").
+export const isNewEdit = (task) => isEdit(task) && !task.session_id && !/\/r([2-9]|\d\d+)$/.test(task.external_ref.id ?? "");
+
+export function freeGb(path = homedir()) {
+  try {
+    const s = statfsSync(path);
+    return (s.bavail * s.bsize) / 1e9;
+  } catch {
+    return Infinity; // can't tell: don't stop all work over it
+  }
+}
+
+// Why a task may not start right now, or null.
+export function holdReason(task, { free, unreviewed }, config = CONFIG) {
+  if (config.resumeFreeGb > 0 && free < config.resumeFreeGb) return `less than ${config.resumeFreeGb} GB free`;
+  if (!isNewEdit(task)) return null;
+  if (config.startFreeGb > 0 && free < config.startFreeGb) return `less than ${config.startFreeGb} GB free, so no new edits`;
+  if (config.maxUnreviewed > 0 && unreviewed >= config.maxUnreviewed) return `${unreviewed} cuts are waiting for review, so no new edits`;
+  return null;
+}
+
+// Close the sessions of cuts that have waited long enough. Everything they need is on the board, in the
+// transcript and in the pack; dispatch resumes one when its decision or a comment arrives.
+export async function parkWaiting(tasks, workspaces, minutes = CONFIG.parkMinutes) {
+  if (!(minutes > 0)) return;
+  for (const task of tasks) {
+    const ws = workspaces.get(task.id);
+    if (!ws || !isEdit(task) || !task.awaiting_review || !task.session_id || !["in_progress", "needs_you"].includes(task.status)) continue;
+    try {
+      const quiet = await quietMinutes(ws);
+      if (!Number.isFinite(quiet) || quiet < minutes || (await undeliveredComments(task.id)).length) continue;
+      await closeWindow(task, ws);
+      workspaces.delete(task.id);
+      await addEvent(task.id, "status", "runner closed the session while the cut waits for review; a decision reopens it");
+      log(`parked CC-${task.id} until its review`);
+    } catch (err) {
+      log(`park CC-${task.id}:`, err.message);
+    }
+  }
+}
+
 // Said when it changes, not every poll.
+let lastHeld = "";
 let lastWaiting = "";
 
 let toldNoColumn = false;
@@ -1053,7 +1117,8 @@ async function agentTasks() {
 export async function tick() {
   const tasks = await agentTasks();
   // priority 0 means none, so sort urgent (1) .. low (4) first and none last.
-  tasks.sort((a, b) => (a.priority || 5) - (b.priority || 5));
+  // Within a priority, finish what has been started (review fixes) before a new edit.
+  tasks.sort((a, b) => (a.priority || 5) - (b.priority || 5) || isNewEdit(a) - isNewEdit(b));
   const workspaces = await taskWorkspaces();
   await closeFinished(workspaces, new Set(tasks.map((t) => t.id))).catch((err) => log("close:", err.message));
   await cleanupWorktrees(workspaces).catch((err) => log("cleanup:", err.message));
@@ -1063,7 +1128,8 @@ export async function tick() {
 }
 
 // Deliver comments and answers to live sessions, and start ready work while there's a free slot.
-export async function dispatch(tasks, workspaces) {
+export async function dispatch(tasks, workspaces, free = freeGb()) {
+  await parkWaiting(tasks, workspaces);
   const waiting = await waitingOnReview(tasks, workspaces);
   let running = slotsInUse(tasks, workspaces, waiting);
   const said = [...waiting].map((id) => `CC-${id}`).join(", ");
@@ -1072,6 +1138,8 @@ export async function dispatch(tasks, workspaces) {
     lastWaiting = said;
   }
 
+  const room = { free, unreviewed: tasks.filter((t) => isEdit(t) && t.awaiting_review).length };
+  const held = [];
   const inProgress = new Set(tasks.filter((t) => t.status === "in_progress").map((t) => t.id));
   for (const id of stalls.keys()) if (!inProgress.has(id)) stalls.delete(id);
 
@@ -1080,9 +1148,14 @@ export async function dispatch(tasks, workspaces) {
     try {
       // Waiting on the owner: a comment from them in a live session counts as their reply.
       if (task.status === "needs_you") {
-        if (!ws) continue;
+        if (!ws && !(isEdit(task) && task.session_id)) continue;
         const pending = await undeliveredComments(task.id);
         if (!pending.length) continue;
+        if (!ws) {
+          // Parked: the resumed session gets the comments in its prompt.
+          if (answersQuestion(pending)) await patchTask(task.id, { status: "ready", question: null }, "&status=eq.needs_you");
+          continue;
+        }
         await typeInto(ws, formatComments(pending));
         await markDelivered(pending);
         if (answersQuestion(pending)) await patchTask(task.id, { status: "in_progress", question: null }, "&status=eq.needs_you");
@@ -1098,6 +1171,9 @@ export async function dispatch(tasks, workspaces) {
             log(`delivered ${pending.length} comment(s) to CC-${task.id}`);
           }
           await checkStalled(task, ws, pending.length);
+        } else if (isEdit(task) && task.session_id && (task.awaiting_review || (await undeliveredComments(task.id)).length)) {
+          // Parked until its review. The decision (or any comment) brings it back, in turn for a slot.
+          if ((await undeliveredComments(task.id)).length) await patchTask(task.id, { status: "ready" }, "&status=eq.in_progress");
         } else if (task.session_id) {
           // Runner-owned session whose window is gone: park it for the owner instead of looping.
           const question = "The session window closed before the task finished. Answer to resume it (add any guidance).";
@@ -1119,6 +1195,11 @@ export async function dispatch(tasks, workspaces) {
       } else if (task.scheduled_on && task.scheduled_on > localDay()) {
         continue; // scheduled for a later day
       } else if (running < CONFIG.maxConcurrent) {
+        const reason = holdReason(task, room);
+        if (reason) {
+          held.push(`CC-${task.id} (${reason})`);
+          continue;
+        }
         // Claim atomically so two runners (laptop + mini) never start the same task.
         const [claimed] = await patchTask(task.id, { status: "in_progress" }, "&status=eq.ready");
         if (!claimed) continue;
@@ -1129,6 +1210,10 @@ export async function dispatch(tasks, workspaces) {
       log(`task CC-${task.id}:`, err.message);
     }
   }
+  const nowHeld = held.join(", ");
+  // Free space moves all the time; only a change in what is held, or why, is worth a line.
+  if (nowHeld !== lastHeld) log(nowHeld ? `not started yet: ${nowHeld}` : "nothing is held back any more");
+  lastHeld = nowHeld;
 }
 
 async function main() {
