@@ -170,9 +170,27 @@ async function taskWorkspaces() {
   return map;
 }
 
+// A task's window can hold other tabs (someone opened their own chat in it), and cmux acts on whichever
+// tab is showing. Find the session's own: the only tab, or the one tab named for the task. Returns
+// { surface, shared }; surface is null when that can't be told, and then nothing may be typed or closed.
+export function taskTab(tree, workspace) {
+  const ws = tree.windows?.flatMap((w) => w.workspaces ?? []).find((w) => w.ref === workspace);
+  const tabs = (ws?.panes ?? []).flatMap((p) => p.surfaces ?? []);
+  if (tabs.length === 1) return { surface: tabs[0].ref, shared: false };
+  const id = ws?.title?.match(/\bCC-(\d+)\b/)?.[1];
+  const mine = id ? tabs.filter((s) => s.type === "terminal" && new RegExp(`\\bCC-${id}\\b`).test(s.title ?? "")) : [];
+  return { surface: mine.length === 1 ? mine[0].ref : null, shared: tabs.length > 1 };
+}
+
+const findTab = async (workspace) => taskTab(JSON.parse(await cmux("tree", "--all", "--json", "--workspace", workspace)), workspace);
+
+// Throws rather than type into a tab that might be someone else's; the message stays undelivered.
 async function typeInto(workspace, text) {
-  await cmux("send", "--workspace", workspace, "--", text.replace(/\s*\n\s*/g, " ").replace(/\\/g, "\\\\"));
-  await cmux("send-key", "--workspace", workspace, "enter");
+  const { surface } = await findTab(workspace);
+  if (!surface) throw new Error(`can't tell which tab of ${workspace} is the session's`);
+  const at = ["--workspace", workspace, "--surface", surface];
+  await cmux("send", ...at, "--", text.replace(/\s*\n\s*/g, " ").replace(/\\/g, "\\\\"));
+  await cmux("send-key", ...at, "enter");
 }
 
 const localDay = () => new Date().toLocaleDateString("en-CA");
@@ -585,7 +603,9 @@ const screens = new Map();
 async function quietMinutes(workspace) {
   let text;
   try {
-    text = await cmux("read-screen", "--workspace", workspace);
+    const { surface, shared } = await findTab(workspace);
+    if (!surface && shared) return 0; // can't tell whose tabs these are, so never call it idle
+    text = await cmux("read-screen", "--workspace", workspace, ...(surface ? ["--surface", surface] : []));
   } catch {
     return Infinity; // can't be read, so there's nothing in it to protect
   }
@@ -626,9 +646,18 @@ async function closeOne(task, workspace) {
     const quiet = await quietMinutes(workspace);
     if (minutesSince(since) < CONFIG.closeAfterMinutes || quiet < CONFIG.closeAfterMinutes) return;
   }
-  await keepCmuxOpen(workspace);
-  // --force because cmux refuses to close a window with a running process, which an idle claude is.
-  await cmux("close-workspace", "--workspace", workspace, "--force");
+  // Someone else's tabs share the window: close only the session's own.
+  const { surface, shared } = await findTab(workspace);
+  if (shared) {
+    if (!surface) throw new Error(`can't tell which tab of ${workspace} is the session's`);
+    await cmux("close-surface", "--workspace", workspace, "--surface", surface);
+    // The window is theirs now; without the task's name the runner leaves it alone.
+    await cmux("rename-workspace", "--workspace", workspace, `Kept open (was CC-${task.id})`);
+  } else {
+    await keepCmuxOpen(workspace);
+    // --force because cmux refuses to close a window with a running process, which an idle claude is.
+    await cmux("close-workspace", "--workspace", workspace, "--force");
+  }
   screens.delete(workspace);
   await addEvent(task.id, "status", "runner closed the session window");
   log(`closed CC-${task.id} (${task.status})`);
