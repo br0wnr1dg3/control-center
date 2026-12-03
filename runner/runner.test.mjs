@@ -29,6 +29,7 @@ const state = JSON.parse(readFileSync(join(dir, "state.json"), "utf8"));
 if (cmd === "list-workspaces") console.log(state.windows.map((w) => \`  \${w.ref}  CC-\${w.task} \${w.title} \`).join("\\n"));
 if (cmd === "read-screen") console.log(state.windows.find((w) => w.ref === args[args.indexOf("--workspace") + 1])?.screen ?? "");
 if (cmd === "new-workspace") console.log("OK workspace:900");
+if (cmd === "tree") console.log(JSON.stringify({ windows: [{ workspaces: state.windows.map((w) => ({ ref: w.ref, title: \`CC-\${w.task} \${w.title}\`, panes: [{ surfaces: w.tabs ?? [{ ref: "surface:" + w.ref.split(":")[1], type: "terminal", title: "CC-" + w.task }] }] })) }] }));
 `,
 );
 chmodSync(fake, 0o755);
@@ -418,4 +419,48 @@ test("a session signs in with its team's Infisical identity, else the machine's"
   assert.equal(signIn("acme", { ...plain, "infisical client id acme": "acme-id" }), "a.shared.z");
   // A key that isn't a plain slug never reaches the script.
   assert.doesNotMatch(runner.machineSecretsLogin('x"; touch /tmp/pwned; "'), /pwned/);
+});
+
+// ---------- Tabs ----------
+
+const calls = () => readFileSync(join(home, "calls.log"), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
+const tabs = (t, ...titles) => {
+  t.window.tabs = titles.map((title, i) => ({ ref: `surface:${t.id}${i}`, type: "terminal", title }));
+  show();
+};
+const say = (t) => db("task_comments", { method: "POST", body: { task_id: t.id, author: "me", body: "Make it louder" } });
+
+test("a message goes to the session's own tab, not whichever is showing", async () => {
+  const t = await session();
+  tabs(t, "My own chat", `* CC-${t.id} Cut`);
+  await say(t);
+  await dispatch();
+  const sent = calls().filter(([c]) => c === "send" || c === "send-key");
+  assert.ok(sent.length >= 2);
+  for (const c of sent) assert.equal(c[c.indexOf("--surface") + 1], `surface:${t.id}1`);
+});
+
+test("when the tab can't be told, nothing is typed and the message waits", async () => {
+  const t = await session();
+  tabs(t, "My own chat", "Another chat");
+  await say(t);
+  await dispatch();
+  assert.equal(calls().filter(([c]) => c === "send").length, 0);
+  const [c] = await db(`task_comments?task_id=eq.${t.id}&select=delivered_at`);
+  assert.equal(c.delivered_at, null);
+});
+
+test("closing a task's shared window closes only its tab", async () => {
+  const t = await session();
+  tabs(t, "My own chat", `CC-${t.id} Cut`);
+  await db(`tasks?id=eq.${t.id}`, { method: "PATCH", body: { status: "cancelled" } });
+  await runner.closeFinished(workspacesOf(), new Set());
+  const closed = calls().filter(([c]) => c.startsWith("close-"));
+  assert.deepEqual(closed, [["close-surface", "--workspace", t.window.ref, "--surface", `surface:${t.id}1`]]);
+});
+
+test("taskTab: CC-36 is not CC-362, and a lone tab needs no name", () => {
+  const tree = (...titles) => ({ windows: [{ workspaces: [{ ref: "workspace:1", title: "CC-36 x", panes: [{ surfaces: titles.map((title, i) => ({ ref: `surface:${i}`, type: "terminal", title })) }] }] }] });
+  assert.deepEqual(runner.taskTab(tree("CC-362 x", "chat"), "workspace:1"), { surface: null, shared: true });
+  assert.deepEqual(runner.taskTab(tree("zsh"), "workspace:1"), { surface: "surface:0", shared: false });
 });
