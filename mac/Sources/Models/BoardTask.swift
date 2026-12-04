@@ -358,10 +358,11 @@ struct InboxItem: Codable, Identifiable, Equatable {
     /// hand-off), a session stopping, or the notes agents and Claude post as they work.
     var needsYou: Bool {
         guard kind != "done", kind != "stalled", !(kind == "comment" && (author == "agent" || author == "claude")) else { return false }
-        // On a finished task there's nothing left to answer, pick up or decide, and an approval is usually
-        // what finished it. Only what a person wrote there is still worth reading (a client replying by
-        // email to a closed request, say).
-        if task.status == .done || task.status == .cancelled { return kind == "comment" && !isReviewDecision }
+        // A review's decision goes to the agent (or finishes the task); it asks nothing of the owner.
+        if isReviewDecision { return false }
+        // On a finished task there's nothing left to answer or pick up. Only what a person wrote there is
+        // still worth reading (a client replying by email to a closed request, say).
+        if task.status == .done || task.status == .cancelled { return kind == "comment" }
         return true
     }
 
