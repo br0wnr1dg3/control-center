@@ -357,8 +357,16 @@ struct InboxItem: Codable, Identifiable, Equatable {
     /// Something for you to act on or read: not an agent finishing (anything left for you comes back as a
     /// hand-off), a session stopping, or the notes agents and Claude post as they work.
     var needsYou: Bool {
-        kind != "done" && kind != "stalled" && !(kind == "comment" && (author == "agent" || author == "claude"))
+        guard kind != "done", kind != "stalled", !(kind == "comment" && (author == "agent" || author == "claude")) else { return false }
+        // On a finished task there's nothing left to answer, pick up or decide, and an approval is usually
+        // what finished it. Only what a person wrote there is still worth reading (a client replying by
+        // email to a closed request, say).
+        if task.status == .done || task.status == .cancelled { return kind == "comment" && !isReviewDecision }
+        return true
     }
+
+    /// The message a review's decision posts (decide_review writes these openings).
+    var isReviewDecision: Bool { kind == "comment" && (body.hasPrefix("Approved \"") || body.hasPrefix("Changes requested on \"")) }
 
     var symbol: String {
         switch kind {
