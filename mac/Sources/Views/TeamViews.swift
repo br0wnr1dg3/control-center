@@ -418,9 +418,10 @@ struct ProjectSpecCard: View {
                     )) {
                         Text("I review and merge").tag("owner")
                         Text("A review agent merges when CI is green").tag("agent")
+                        Text("A review agent merges them each evening").tag("daily")
                     }
                     .fixedSize()
-                    .help("With a review agent, a fresh session takes each PR to merged: it waits for the repo's AI review pipeline where there is one (or runs /code-review where there isn't), fixes what's left and merges once CI passes. It asks you only when a finding needs your call.")
+                    .help("With a review agent, a fresh session takes each PR to merged: it waits for the repo's AI review pipeline where there is one (or runs /code-review where there isn't), fixes what's left and merges once CI passes. It asks you only when a finding needs your call. Each evening does the same for all the team's open PRs in one session at 6pm on weekdays, merging only into the base branch (e.g. staging), and gives you one task for any it held back.")
                 }
                 .padding(.leading, 22)
             } else if let description = spec.description, !description.isEmpty {

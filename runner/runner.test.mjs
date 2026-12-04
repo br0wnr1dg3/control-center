@@ -98,6 +98,7 @@ before(async () => {
 
 after(async () => {
   await db(`tasks?team_id=eq.${team.id}`, { method: "DELETE" });
+  await db(`projects?team_id=eq.${team.id}`, { method: "DELETE" });
   await db(`teams?id=eq.${team.id}`, { method: "DELETE" });
   rmSync(home, { recursive: true, force: true });
 });
@@ -514,4 +515,86 @@ test("parking leaves other work, and cuts with an unread comment, alone", async 
 test("packNames takes only plain folder names", () => {
   const links = [{ url: "file:///U/a/flixr-packs/zyg/brush-test-45s/deliver" }, { url: "file:///x/flixr-packs/zyg/a;b" }, { url: "https://x.y" }];
   assert.deepEqual(runner.packNames({ links }), ["brush-test-45s"]);
+});
+
+// ---------- The evening PR review (pr_review = 'daily') ----------
+
+const pr = (n, repo = "acme/app") => ({ title: `PR #${n}`, url: `https://github.com/${repo}/pull/${n}` });
+// Thursday and Saturday, local time.
+const at = (day, hour) => new Date(2030, 0, day, hour, 30);
+const THU = 3;
+const SAT = 5;
+let reviewDay = 10; // each test takes its own Thursday, since a team is looked at once a day per machine
+const nextThursday = () => (reviewDay += 7);
+
+async function dailyProject() {
+  const name = `Daily ${stamp}`;
+  const [existing] = await db(`projects?name=eq.${encodeURIComponent(name)}&select=name`);
+  if (!existing) await db("projects", { method: "POST", body: { name, team_id: team.id, pr_review: "daily" } });
+  return name;
+}
+const batches = () => db(`tasks?team_id=eq.${team.id}&labels=cs.{pr-review-batch}&select=*`);
+// What gh would say, without asking it.
+const fakeGh = (states = {}) => async (p) => ({ state: states[p.number] ?? "OPEN", isDraft: p.number === 99, title: `Change ${p.number}`, baseRefName: "staging" });
+const fakeBase = async () => "staging";
+// The test evenings are years ahead, so look back far enough to see the tasks made today.
+const config = { dailyReviewHour: 18, dailyReviewDays: 10000 };
+
+test("linkedPrs: each PR once, oldest task first, none from agents still at work", () => {
+  const prs = runner.linkedPrs([
+    { id: 3, kind: "agent", status: "done", links: [pr(12), { url: "file:///x" }] },
+    { id: 1, kind: "agent", status: "done", links: [pr(10), pr(12)] },
+    { id: 2, kind: "agent", status: "in_progress", links: [pr(11)] },
+    { id: 4, kind: "human", status: "ready", links: [pr(13, "acme/api")] },
+    { id: 5, kind: "agent", status: "cancelled", links: [pr(14)] },
+  ]);
+  assert.deepEqual(prs.map((p) => `${p.repo}#${p.number} CC-${p.task}`), ["acme/app#10 CC-1", "acme/app#12 CC-1", "acme/api#13 CC-4"]);
+});
+
+test("the evening review is queued once, on weekday evenings, with the open PRs only", async () => {
+  const project = await dailyProject();
+  await task({ project, status: "done", links: [pr(1)] });
+  await task({ project, status: "done", links: [pr(2), pr(99)] });
+  await task({ project, status: "in_progress", links: [pr(3)] });
+  await task({ status: "done", links: [pr(4)] }); // not in a daily project
+  const opts = { prInfo: fakeGh({ 2: "MERGED" }), repoBase: fakeBase, config };
+  const day = nextThursday();
+
+  assert.equal((await runner.queueDailyReviews({ ...opts, now: at(day, 17) })).length, 0, "before 6pm");
+  assert.equal((await runner.queueDailyReviews({ ...opts, now: at(day + SAT - THU, 19) })).length, 0, "Saturday");
+  const [queued] = await runner.queueDailyReviews({ ...opts, now: at(day, 18) });
+  assert.ok(queued);
+  assert.equal(queued.status, "ready");
+  assert.deepEqual(queued.labels, ["pr-review-batch"]);
+  assert.match(queued.description, /pull\/1: Change 1/);
+  assert.doesNotMatch(queued.description, /pull\/(2|3|4|99)\b/);
+  assert.equal((await runner.queueDailyReviews({ ...opts, now: at(day, 20) })).length, 0, "already queued");
+  assert.equal((await batches()).length, 1);
+});
+
+test("a second runner can't queue the same evening's review", async () => {
+  const project = await dailyProject();
+  await task({ project, status: "done", links: [pr(1)] });
+  const day = new Date(2030, 0, nextThursday()).toLocaleDateString("en-CA");
+  const batch = { title: "Review", kind: "agent", status: "ready", team_id: team.id, labels: ["pr-review-batch"], scheduled_on: day, source: "test" };
+  await db("tasks", { method: "POST", body: batch });
+  await assert.rejects(db("tasks", { method: "POST", body: batch }), /23505|duplicate key/);
+});
+
+test("an evening with no open PRs queues nothing", async () => {
+  const project = await dailyProject();
+  await task({ project, status: "done", links: [pr(5)] });
+  const queued = await runner.queueDailyReviews({ prInfo: fakeGh({ 5: "CLOSED" }), repoBase: fakeBase, config, now: at(nextThursday(), 18) });
+  assert.equal(queued.length, 0);
+  assert.equal((await batches()).length, 0);
+});
+
+test("daily projects' sessions open the PR and leave the merging to the evening", () => {
+  const text = runner.codeChanges({ id: 7, labels: [] }, { base: "staging" }, { name: "Eng", pr_review: "daily" });
+  assert.match(text, /--base staging/);
+  assert.match(text, /Don't merge it and don't queue a review/);
+  const batch = runner.batchReview({ id: 8, labels: ["pr-review-batch"] });
+  assert.match(batch, /not the repo's default branch/);
+  assert.match(batch, /Decide on <N> held PR/);
+  assert.ok(runner.isBatchReview({ labels: ["pr-review-batch"] }));
 });

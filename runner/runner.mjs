@@ -57,6 +57,10 @@ const CONFIG = {
   orphanDays: Number(process.env.CC_ORPHAN_DAYS ?? 3),
   repoSyncMinutes: Number(process.env.CC_REPO_SYNC_MINUTES ?? 10),
   updateMinutes: Number(process.env.CC_UPDATE_MINUTES ?? 10),
+  // Teams whose projects have pr_review = 'daily' get one review session for their agents' open PRs
+  // from this hour (local time) on weekdays. PRs linked from tasks older than this many days are left out.
+  dailyReviewHour: Number(process.env.CC_PR_REVIEW_HOUR ?? 18),
+  dailyReviewDays: Number(process.env.CC_PR_REVIEW_DAYS ?? 60),
 };
 const TASKS_DIR = join(CONFIG.home, "tasks");
 // Whose board this is, as agent prompts name them (CC_OWNER_NAME; neutral when unset).
@@ -386,30 +390,60 @@ const formatRepos = (repos) =>
 
 // How a session in a repo gets its work merged. By default the owner reviews and merges every PR; a
 // project with pr_review = 'agent' has a second, fresh session review it (so it isn't marking its own
-// homework) and merge once CI is green. That review session is a task labelled pr-review.
+// homework) and merge once CI is green. That review session is a task labelled pr-review. With 'daily' the
+// session just opens its PR; one evening session per team reviews them all (see queueDailyReviews).
+//
+// Repos with the ai-review + bugbot-auto-triage workflows already review every PR and push fixes; a
+// second reviewer would duplicate it, race its pushes and restart its rounds. There the reviewer only
+// waits for that pipeline, finishes what it left, and merges.
+const reviewSteps = (id) => `  a. \`gh pr view <n> -R <owner/repo> --json number,title,url,state,headRefName,baseRefName,body\`. If it's already merged or closed, say so and move on.
+  b. Check out its head without taking the branch (the author's worktree may still have it): \`git fetch origin <headRefName> && git switch --detach FETCH_HEAD\`.
+  c. Find out whether the repo reviews its own PRs: does \`.github/workflows/ai-review.yml\` or \`bugbot-auto-triage.yml\` exist?
+     - Yes (the AI review pipeline): don't run your own review and don't push while it's working. Wait until its checks, including \`triage-gate\`, have finished: \`gh pr checks <n> --watch\`, then run it again after a minute, since the bot's fix commits start new rounds; it's settled when a re-check shows nothing pending. Then read what it left: \`gh pr view <n> --comments\` and any unresolved review threads. A finding still open (not fixed, not marked False Positive / Not a Bug) is yours to deal with as in step d.
+     - No: review it yourself with the code-review skill: the Skill tool with skill "code-review" and args "high <n>".
+  d. Fix findings that are clearly right and within the PR's scope, commit, and push to the PR with \`git push origin HEAD:<headRefName>\` (fetch and rebase onto it first if it moved; never force-push). Comment on the PR (\`gh pr comment\`) with what you found and changed. After pushing in a pipeline repo, wait for it to settle again.
+  e. A finding that needs ${OWNER}'s judgment (product behaviour, a big rework, anything you're unsure is a bug) means the PR isn't merged: it's held for ${OWNER}.
+  f. All checks must pass: \`gh pr checks <n>\`. If one fails because of this PR and the fix is clear, fix, push and wait again; otherwise hold it. If the repo has no checks at all, run its tests and build yourself and only go on if they pass.
+  g. Merge with \`gh pr merge <n> --squash\` (or the method the repo allows). Never use --admin or bypass branch protection; if protection needs a human approval, hold it with that as the reason.`;
+
 export function codeChanges(task, repo, project) {
   const id = task.id;
-  // Repos with the ai-review + bugbot-auto-triage workflows already review every PR and push fixes; a
-  // second reviewer would duplicate it, race its pushes and restart its rounds. There the session only
-  // waits for that pipeline, finishes what it left, and merges.
   if (task.labels?.includes("pr-review")) {
     return `- This task takes a pull request to merged: the one named in the title and description. You didn't write it; judge it on its merits.
-  1. \`gh pr view <n> --json number,title,url,state,headRefName,baseRefName,body\`. If it's already merged or closed, complete_task saying so and stop.
-  2. Check out its head without taking the branch (the author's worktree may still have it): \`git fetch origin <headRefName> && git switch --detach FETCH_HEAD\`.
-  3. Find out whether the repo reviews its own PRs: does \`.github/workflows/ai-review.yml\` or \`bugbot-auto-triage.yml\` exist?
-     - Yes (the AI review pipeline): don't run your own review and don't push while it's working. Wait until its checks, including \`triage-gate\`, have finished: \`gh pr checks <n> --watch\`, then run it again after a minute, since the bot's fix commits start new rounds; it's settled when a re-check shows nothing pending. Then read what it left: \`gh pr view <n> --comments\` and any unresolved review threads. A finding still open (not fixed, not marked False Positive / Not a Bug) is yours to deal with as in step 4.
-     - No: review it yourself with the code-review skill: the Skill tool with skill "code-review" and args "high <n>".
-  4. Fix findings that are clearly right and within the PR's scope, commit, and push to the PR with \`git push origin HEAD:<headRefName>\` (fetch and rebase onto it first if it moved; never force-push). Comment on the PR (\`gh pr comment\`) with what you found and changed. After pushing in a pipeline repo, wait for it to settle again.
-  5. If a finding needs ${OWNER}'s judgment (product behaviour, a big rework, anything you're unsure is a bug), don't merge: ask_human with the finding and options (fix it a given way / merge as is / close).
-  6. All checks must pass: \`gh pr checks <n>\`. If one fails because of this PR and the fix is clear, fix, push and wait again; otherwise ask_human. If the repo has no checks at all, run its tests and build yourself and only continue if they pass.
-  7. Merge with \`gh pr merge <n> --squash\` (or the method the repo allows). Never use --admin or bypass branch protection; if protection needs a human approval, hand it over with add_human_task(parent_id=${id}, title="Approve and merge PR #<n>: ...").
-  8. complete_task with what was found (by the pipeline or by you), what you fixed, and the merge commit.`;
+${reviewSteps(id)}
+  If you hold it, ask_human(id=${id}) with the finding and options (fix it a given way / merge as is / close), or for an approval, add_human_task(parent_id=${id}, title="Approve and merge PR #<n>: ...").
+  When it's merged (or was already), complete_task with what was found (by the pipeline or by you), what you fixed, and the merge commit.`;
   }
   const open = `commit to this branch, push it with \`git push -u origin HEAD\`, open a PR against ${repo.base} (\`gh pr create --base ${repo.base}\`), attach the PR with add_links`;
   if (project?.pr_review === "agent") {
     return `- Code changes: ${open}, then queue its review: add_task(title="Review and merge PR #<n>: <PR title>", kind="agent", ready=true, parent_id=${id}, project="${project.name}", repo="${repo.path}", labels=["pr-review"], source="agent", description="<PR url, what it changes, how you tested it, anything the reviewer should look at>"). A fresh session takes it from there (the repo's AI review pipeline if it has one, otherwise /code-review) and merges it once CI is green, so don't merge it yourself. Then finish this task. The runner removes this worktree once the PR is merged.`;
   }
+  if (project?.pr_review === "daily") {
+    return `- Code changes: ${open} (title "PR #<n>: <PR title>"; the link is how the evening review finds it). Put in the PR description what it changes, how you tested it and anything a reviewer should look at, and if it has to merge before or after another PR, say which. Don't merge it and don't queue a review: an evening session reviews and merges the day's PRs. Then finish this task. The runner removes this worktree once the PR is merged.`;
+  }
   return `- Code changes: ${open}, then hand review to ${OWNER} with add_human_task(parent_id=${id}, title="Review and merge PR #<n>: ..."). Never merge it yourself unless ${OWNER} explicitly asks you to in this task. The runner removes this worktree once the PR is merged.`;
+}
+
+// The evening session for a team with pr_review = 'daily'. It has no repo of its own: it starts in the
+// team folder and checks each PR out in a throwaway worktree, so main checkouts and authors' worktrees
+// are left as they are.
+export const isBatchReview = (task) => Boolean(task.labels?.includes("pr-review-batch"));
+
+export function batchReview(task) {
+  const id = task.id;
+  const scratch = (n) => `<local repo>/.claude/worktrees/review-${id}-${n}`;
+  return `- This task reviews the open pull requests listed in the description, which ${OWNER}'s agents opened, and merges each one that passes into its base branch. You didn't write them; judge each on its merits. Work through them one at a time, in the order the list gives, except that a PR whose description says it depends on another goes after it.
+- For each PR:
+  0. Make a scratch worktree in its local repo: \`git -C <local repo> fetch origin && git -C <local repo> worktree add --detach ${scratch("<n>")} origin/<base>\`, and work in it (cd there). If the repo isn't checked out here, hold the PR.
+${reviewSteps(id)}
+  The base rule: merge only if the PR's baseRefName is the "merges into" branch the list gives AND that branch is not the repo's default branch (\`gh repo view <owner/repo> --json defaultBranchRef -q .defaultBranchRef.name\`). Otherwise hold it ("targets <branch>"): production branches are ${OWNER}'s to merge.
+  First look for PRs held on an earlier evening: list_tasks(view="human", team=<this team>, query="held PR"). A PR listed in one of those that has no new commits or comments since that task was made: don't review it again, just count it as still held.
+  h. Afterwards remove the scratch worktree: \`git -C <local repo> worktree remove ${scratch("<n>")}\` (never --force; if it refuses, leave it and say so).
+  i. If you merged it, find any open task about it (list_tasks(view="open", query="#<n>")): complete a "Review and merge PR #<n>" human task with "Merged by the evening review", and leave other tasks alone.
+- Don't ask_human per PR; keep going to the next one. Comments you leave on PRs are read by the client's team: write them plainly, without local paths or internal notes.
+- At the end:
+  1. If any PR is newly held, and no "Decide on ... held PR(s)" task from an earlier evening is still open, add one: add_human_task(parent_id=${id}, title="Decide on <N> held PR(s) from the evening review", description=<for each: link, one line on what it does, why it's held, and the options (fix it a given way / merge as is / close)>). If one is open, add the new ones to it with add_comment(author="agent") instead, and complete it if every PR it lists has since been merged or closed.
+  2. complete_task(id=${id}, summary=<merged: PR, one line each, merge commit; fixed along the way; held: PR and reason>).`;
 }
 
 function taskPrompt(task, sessionId, dir, comments, activity, team, project, repo, folder, files = []) {
@@ -443,10 +477,10 @@ How to work:
       repo
         ? `You are in your own git worktree of ${repo.name}, on branch worktree-${worktreeName(task)}, started from the latest origin/${repo.base}; other sessions use other worktrees, so stay in it. Save notes and drafts that aren't code in ${dir}.`
         : folder
-          ? `You are in ${team.name}'s working folder ${folder.path}${folder.repos.length ? `, which holds these repos:\n${folder.repos.map((r) => `  - ${r.name}${r.description ? `: ${r.description}` : ""}`).join("\n")}\n` : ""}. Save notes and drafts in ${dir}. If you change code in a repo, don't edit its main checkout (other work may be using it): make a worktree with \`git -C <repo> worktree add .claude/worktrees/${worktreeName(task)} -b worktree-${worktreeName(task)}\`, work there, and record it with update_task(id=${id}, worktree="<full path>") so the runner can clean it up. If it's clear which repo this task is about, also set update_task(id=${id}, repo="<name>") so future sessions start in it.`
+          ? `You are in ${team.name}'s working folder ${folder.path}${folder.repos.length ? `, which holds these repos:\n${folder.repos.map((r) => `  - ${r.name}${r.description ? `: ${r.description}` : ""}`).join("\n")}\n` : ""}. Save notes and drafts in ${dir}.${isBatchReview(task) ? "" : ` If you change code in a repo, don't edit its main checkout (other work may be using it): make a worktree with \`git -C <repo> worktree add .claude/worktrees/${worktreeName(task)} -b worktree-${worktreeName(task)}\`, work there, and record it with update_task(id=${id}, worktree="<full path>") so the runner can clean it up. If it's clear which repo this task is about, also set update_task(id=${id}, repo="<name>") so future sessions start in it.`}`
           : `Your working directory is ${dir}; save drafts and outputs here.`
     } Attach important outputs with update_task(id=${id}, add_links=[{title, url: "file://..."}]).${
-      repo ? `\n${codeChanges(task, repo, project)}` : ""
+      repo ? `\n${codeChanges(task, repo, project)}` : isBatchReview(task) ? `\n${batchReview(task)}` : ""
     }
 - Use the control-center MCP tools. Write comments and hand-off instructions in Markdown. Log progress with update_task(id=${id}, log=...). Post anything ${OWNER} should read (a draft, a finding, a decision you made) with add_comment(id=${id}, body, author="agent"); it lands in his inbox.
 - If you need a decision or information from ${OWNER}: call ask_human(id=${id}, question, session_id="${sessionId}"), with options=[{label, description}] when it's a choice, then ask the same question here and wait. Don't use the AskUserQuestion picker: ${OWNER} usually answers from the board, where it doesn't show. He may answer here, or on the board, in which case it's typed in here as "${OWNER} on the board: ...". Once answered, call update_task(id=${id}, status="in_progress").
@@ -480,7 +514,9 @@ async function launch(task, { resume = false } = {}) {
   const synced = task.team_id
     ? await db(`repos?team_id=eq.${task.team_id}&select=name,path,description,aliases,base_branch,hidden&order=name`)
     : [];
-  let repo = workRepo(task, team, project, synced);
+  // The evening review spans the team's repos: it names several in its description and works in scratch
+  // worktrees of its own, so it starts in the team folder.
+  let repo = isBatchReview(task) ? null : workRepo(task, team, project, synced);
   if (repo && !task.repo) await patchTask(task.id, { repo: repo.name }); // show the match on the board
   // An existing worktree (resume, or a relaunch) is entered directly; otherwise one is made from the
   // freshly fetched base branch.
@@ -1114,7 +1150,96 @@ async function agentTasks() {
   }
 }
 
+// ---------- The evening PR review (pr_review = 'daily') ----------
+
+const PR_URL = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)(?![\d])/;
+
+// The PRs a team's tasks link to, oldest task first, once each. A task whose agent is still at work is
+// skipped: it may still be pushing to its PR.
+export function linkedPrs(tasks) {
+  const prs = new Map();
+  for (const t of [...tasks].sort((a, b) => a.id - b.id)) {
+    if (t.status === "cancelled" || (t.kind === "agent" && ["ready", "in_progress", "needs_you"].includes(t.status))) continue;
+    for (const link of t.links ?? []) {
+      const m = PR_URL.exec(link.url ?? "");
+      const key = m && `${m[1].toLowerCase()}#${m[2]}`;
+      if (m && !prs.has(key)) prs.set(key, { repo: m[1], number: Number(m[2]), url: m[0], task: t.id });
+    }
+  }
+  return [...prs.values()];
+}
+
+async function ghPr(pr) {
+  const { stdout } = await run("gh", ["pr", "view", pr.url, "--json", "state,isDraft,title,baseRefName"]);
+  return JSON.parse(stdout);
+}
+
+const dailyQueued = new Map(); // team id -> the day its evening review was looked at on this machine
+
+// From dailyReviewHour on weekdays, queue each daily team's review of its open PRs, if it has any. The
+// unique index on (team, day) for pr-review-batch tasks keeps two runners from both queueing one.
+export async function queueDailyReviews({ now = new Date(), prInfo = ghPr, repoBase = baseBranch, config = CONFIG } = {}) {
+  const weekday = now.getDay() >= 1 && now.getDay() <= 5;
+  if (!weekday || now.getHours() < config.dailyReviewHour) return [];
+  const day = now.toLocaleDateString("en-CA");
+  const projects = await db("projects?pr_review=eq.daily&team_id=not.is.null&select=name,team_id");
+  const queued = [];
+  for (const teamId of new Set(projects.map((p) => p.team_id))) {
+    if (dailyQueued.get(teamId) === day) continue;
+    const already = await db(`tasks?team_id=eq.${teamId}&labels=cs.{pr-review-batch}&scheduled_on=eq.${day}&select=id`);
+    if (already.length) {
+      dailyQueued.set(teamId, day);
+      continue;
+    }
+    const names = projects.filter((p) => p.team_id === teamId).map((p) => `"${p.name.replace(/"/g, '\\"')}"`);
+    const since = new Date(now.getTime() - config.dailyReviewDays * 86400000).toISOString();
+    const [[team], tasks, repos] = await Promise.all([
+      db(`teams?id=eq.${teamId}&select=id,name,base_branch`),
+      db(`tasks?team_id=eq.${teamId}&project=in.(${encodeURIComponent(names.join(","))})&created_at=gte.${since}&select=id,kind,status,links`),
+      db(`repos?team_id=eq.${teamId}&select=path,github_url,base_branch`),
+    ]);
+    const open = [];
+    for (const pr of linkedPrs(tasks)) {
+      try {
+        const info = await prInfo(pr);
+        if (info.state !== "OPEN" || info.isDraft) continue;
+        const local = repos.find((r) => r.github_url?.toLowerCase().replace(/\.git$|\/$/g, "").endsWith(`github.com/${pr.repo.toLowerCase()}`));
+        const into = local ? await repoBase(expandHome(local.path), [local.base_branch, team.base_branch]).catch(() => null) : null;
+        open.push({ ...pr, ...info, local: local?.path, into });
+      } catch (err) {
+        log(`daily review: couldn't read ${pr.url}: ${err.message}`);
+      }
+    }
+    dailyQueued.set(teamId, day);
+    if (!open.length) continue;
+    const lines = open.map(
+      (pr) => `- ${pr.url}: ${pr.title} (from CC-${pr.task}) · ${pr.local ? `local repo ${pr.local}` : "not checked out here"} · base ${pr.baseRefName}${pr.into ? `, merges into ${pr.into}` : ""}`,
+    );
+    try {
+      const [task] = await db("tasks", {
+        method: "POST",
+        body: {
+          title: `Review and merge ${team.name}'s open PRs`,
+          description: `The open pull requests ${team.name}'s agents opened, oldest first:\n${lines.join("\n")}\n\nDone when each is merged or held for ${OWNER} with a reason.`,
+          kind: "agent",
+          status: "ready",
+          team_id: teamId,
+          labels: ["pr-review-batch"],
+          scheduled_on: day,
+          source: "runner",
+        },
+      });
+      queued.push(task);
+      log(`queued the evening PR review for ${team.name} as CC-${task.id} (${open.length} PR(s))`);
+    } catch (err) {
+      if (!/23505|duplicate key/.test(err.message)) throw err; // another runner queued it first
+    }
+  }
+  return queued;
+}
+
 export async function tick() {
+  await queueDailyReviews().catch((err) => log("daily review:", err.message));
   const tasks = await agentTasks();
   // priority 0 means none, so sort urgent (1) .. low (4) first and none last.
   // Within a priority, finish what has been started (review fixes) before a new edit.
