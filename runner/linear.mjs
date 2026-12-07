@@ -6,6 +6,10 @@
 // linear_upsert_issue in Postgres, which keeps it to one task per issue. Out: triggers put updates in
 // linear_outbox whichever client caused them, and every tick the runner posts them, in order per task.
 //
+// Issues also start here: a task made with external_ref.pending (the open_ticket tool, for a change a
+// support email asked for) gets its issue opened and delegated to the app, and from then on is like any
+// delegated issue.
+//
 // A finished task takes the delegate off its issue. That's what makes delegating it again mean something:
 // otherwise an issue still delegated after its work finished looks the same as one delegated a second time.
 //
@@ -115,6 +119,19 @@ export const COMMENT_CREATE = `mutation CommentCreate($input: CommentCreateInput
   commentCreate(input: $input) { success }
 }`;
 
+export const TEAM_QUERY = `query Team($key: String!) {
+  viewer { id }
+  teams(filter: { key: { eq: $key } }) { nodes { id } }
+}`;
+
+export const ISSUE_CREATE = `mutation IssueCreate($input: IssueCreateInput!) {
+  issueCreate(input: $input) { issue { id identifier url } }
+}`;
+
+export const ISSUE_REF = `query IssueRef($id: String!) {
+  issue(id: $id) { id identifier url }
+}`;
+
 async function listIssues(filter) {
   const issues = [];
   let after = null;
@@ -180,11 +197,16 @@ export function teamsByLinearKey(teams, log = () => {}) {
   return map;
 }
 
+// Not the ones still waiting for their issue to be opened: Linear hasn't heard of those.
 const openLinearTasks = (db, teamIds, mirror) =>
   db(
     `tasks?team_id=in.(${teamIds.join(",")})&external_ref->>source=eq.linear&status=in.(new,ready,in_progress,needs_you)` +
-      `&external_ref->>mirror=${mirror ? "eq.true" : "is.null"}&select=id,status,session_id,kind,external_ref`,
+      `&external_ref->>mirror=${mirror ? "eq.true" : "is.null"}&external_ref->>pending=is.null&select=id,status,session_id,kind,external_ref`,
   );
+
+// An issue this runner has just opened may not be in Linear's list of delegated issues yet.
+const JUST_OPENED_MS = 10 * 60000;
+const justOpened = (task) => Date.now() - Date.parse(task.external_ref.opened_at ?? 0) < JUST_OPENED_MS;
 
 const taskNote = (db, task_id, kind, body) =>
   db("task_events", { method: "POST", body: { task_id, kind, body, actor: "runner" }, prefer: "return=minimal" });
@@ -234,7 +256,7 @@ export async function pollIssues(db, log = () => {}) {
   const delegatedIds = new Set(delegated.map((i) => i.id));
   for (const task of open) {
     // Only an agent's: a hand-back keeps its task open for the owner after the delegate comes off.
-    if (task.kind === "agent" && !delegatedIds.has(task.external_ref.linear_id)) await undelegated(db, task);
+    if (task.kind === "agent" && !delegatedIds.has(task.external_ref.linear_id) && !justOpened(task)) await undelegated(db, task);
   }
 
   // Off unless a team names whose issues to show.
@@ -256,6 +278,57 @@ export async function pollIssues(db, log = () => {}) {
     }
   }
   return true;
+}
+
+// ---------- Out: a task that needs an issue ----------
+
+// Tried again on the next poll, not the next tick, and the owner is told once.
+const openFailed = new Set();
+
+// The issue is made under the id the task already carries, so a second try (this runner's, or another's
+// at the same moment) finds the first one's issue instead of making another.
+async function openIssue(task) {
+  const { linear_id, team } = task.external_ref;
+  const { viewer, teams } = await linear(TEAM_QUERY, { key: team });
+  const teamId = teams.nodes[0]?.id;
+  if (!teamId) throw new Error(`there is no Linear team ${team}`);
+  try {
+    const input = { id: linear_id, teamId, title: task.title, description: task.description ?? "", priority: task.priority ?? 0, delegateId: viewer.id };
+    return (await linear(ISSUE_CREATE, { input })).issueCreate.issue;
+  } catch (err) {
+    const made = await linear(ISSUE_REF, { id: linear_id }).catch(() => null);
+    if (!made?.issue) throw err;
+    await linear(ISSUE_UPDATE, { id: linear_id, input: { delegateId: viewer.id } });
+    return made.issue;
+  }
+}
+
+export async function openIssues(db, log = () => {}, retry = false) {
+  const pending = await db("tasks?external_ref->>source=eq.linear&external_ref->>pending=eq.true&status=in.(new,ready)&select=id,title,description,priority,status,external_ref");
+  const todo = pending.filter((t) => retry || !openFailed.has(t.id));
+  if (!todo.length || !(await hasCredentials())) return 0;
+  let opened = 0;
+  for (const task of todo) {
+    try {
+      const issue = await openIssue(task);
+      const ref = { source: "linear", id: issue.identifier, url: issue.url, linear_id: issue.id, opened_at: new Date().toISOString() };
+      // Approved work was held as new until it had an issue to report to.
+      const start = task.external_ref.start === true && task.status === "new";
+      const [done] = await db(`tasks?id=eq.${task.id}&external_ref->>pending=eq.true`, { method: "PATCH", body: { external_ref: ref, ...(start ? { status: "ready" } : {}) } });
+      if (done) await taskNote(db, task.id, "note", `opened ${issue.identifier} in Linear${start ? "; ready" : ""}`);
+      openFailed.delete(task.id);
+      opened++;
+      log(`linear: opened ${issue.identifier} for CC-${task.id}`);
+    } catch (err) {
+      log(`linear: couldn't open an issue for CC-${task.id}: ${err.message}`);
+      if (!openFailed.has(task.id)) {
+        openFailed.add(task.id);
+        const body = `Its Linear issue couldn't be opened, so the work hasn't started. Trying again every few minutes: ${err.message.slice(0, 500)}`;
+        await db("task_comments", { method: "POST", body: { task_id: task.id, author: "external", author_name: "Linear", body }, prefer: "return=minimal" });
+      }
+    }
+  }
+  return opened;
 }
 
 // ---------- Out: tasks to issues ----------
@@ -401,8 +474,10 @@ let lastPoll = 0;
 let toldOff = false;
 
 export async function syncLinear(db, { owner, log }) {
+  const poll = Date.now() - lastPoll >= POLL_MINUTES * 60000;
+  await openIssues(db, log, poll);
   await drainOutbox(db, owner, log);
-  if (Date.now() - lastPoll < POLL_MINUTES * 60000) return;
+  if (!poll) return;
   lastPoll = Date.now();
   const polled = await pollIssues(db, log);
   // Said once, for a team with Linear set up on a machine that has no credentials.

@@ -28,3 +28,8 @@ TYPESAFE_API_KEY=
 # AGENTMAIL_API_URL=http://localhost:8799
 # TYPESAFE_API_URL=http://localhost:8799
 # TYPESAFE_API_KEY=local-typesafe-key
+
+# Slack (optional; src/slack.ts): JSON from team key to incoming webhook URL, "*" for every other team.
+# SLACK_WEBHOOKS={"*":"https://hooks.slack.com/services/..."}
+# For mcp/test/support.test.mjs, whose fake also stands in for Slack:
+# SLACK_WEBHOOKS={"*":"http://localhost:8799/slack"}
