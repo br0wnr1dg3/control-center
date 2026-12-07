@@ -424,13 +424,14 @@ export function buildServer(env: Env) {
       const { data: live } = await db.from("email_drafts").select("agentmail_draft_id,in_reply_to").eq("task_id", id).eq("status", "draft").maybeSingle();
       // The draft people review is the one in the inbox, so without it there is nothing to hand over.
       let mailDraft: string;
+      let recipients: { to: string[]; cc: string[] };
       try {
-        mailDraft = await saveMailDraft(env as unknown as EmailEnv, {
+        ({ id: mailDraft, ...recipients } = await saveMailDraft(env as unknown as EmailEnv, {
           inboxId: ref.inbox_id,
           inReplyTo: ref.message_id,
           body,
           previous: live?.agentmail_draft_id ? { id: live.agentmail_draft_id, inReplyTo: live.in_reply_to } : null,
-        });
+        }));
       } catch (err) {
         return fail(`The draft couldn't be saved in the inbox, so nothing was recorded: ${(err as Error).message}`);
       }
@@ -450,9 +451,19 @@ export function buildServer(env: Env) {
       await db.from("task_comments").insert({
         task_id: id,
         author: "agent",
-        body: `**Draft reply to ${to.name ?? to.email ?? "the requester"}** (not sent: it is in the inbox's drafts to review and send)\n\n${quoted}`,
+        body: `**Draft reply to ${to.name ?? to.email ?? "the requester"}** (not sent: it is in the inbox's drafts to review and send)${
+          recipients.cc.length ? `\nCopied in: ${recipients.cc.join(", ")}` : ""
+        }\n\n${quoted}`,
       });
-      return ok({ draft: draft.id, task: `CC-${id}`, status: "saved as a draft in the inbox, not sent", to: to.email ?? null });
+      // Everyone the draft is addressed to, not only who wrote in: an agent told one name warns the
+      // reviewer that the others are missing.
+      return ok({
+        draft: draft.id,
+        task: `CC-${id}`,
+        status: "saved as a draft in the inbox, not sent",
+        to: recipients.to.length ? recipients.to : to.email ?? null,
+        cc: recipients.cc,
+      });
     },
   );
 
@@ -561,6 +572,99 @@ export function buildServer(env: Env) {
         .select()
         .single();
       return error ? fail(error.message) : ok(withKey(data));
+    },
+  );
+
+  server.registerTool(
+    "open_ticket",
+    {
+      description:
+        "Open a Linear issue for a change to one of the team's apps, with a task for the work under the task the request came in on. " +
+        "For a support email that asks for a feature or a change; not for looking something up, and not for work you are doing yourself in this session. " +
+        `The work starts by itself only if someone the support inbox lists as able to approve work asked for it on that email thread; otherwise it waits for ${o}'s go-ahead, which this asks for. ` +
+        "The issue appears in Linear within a minute, and what the working agent does is reported there.",
+      inputSchema: z.object({
+        id: taskId.describe("The task the request came in on"),
+        title: z.string().min(1).max(250).describe("The change as a short imperative, e.g. 'Show training date on the client overview'"),
+        description: z
+          .string()
+          .min(1)
+          .max(20000)
+          .describe("Markdown, read by the client's team in Linear and by the agent who does the work: what is wanted and why (who asked), where in the app, what you found about how to do it, and a 'Done when' checklist. No secrets, local paths or other clients' data."),
+        repo: z.string().optional().describe("The team repo the change is in; the request's own repo when omitted"),
+        priority: priority.optional(),
+        start: z.boolean().optional().describe("false when they asked only for a ticket, not for the work to begin"),
+      }),
+    },
+    async ({ id, title, description, repo, priority, start }) => {
+      const { data: parent, error } = await db
+        .from("tasks")
+        .select("id,team_id,project,labels,priority,repo,external_ref,requested_by,team:teams(key,linear_teams)")
+        .eq("id", id)
+        .maybeSingle();
+      if (error) return fail(error.message);
+      if (!parent) return fail(`CC-${id} not found.`);
+      const team = parent.team as unknown as { key: string; linear_teams: string[] } | null;
+      const linearTeam = team?.linear_teams?.[0];
+      if (!linearTeam) return fail(`CC-${id}'s team has no Linear team in its settings, so there is nowhere to open a ticket. Hand the change to ${o} with add_human_task instead.`);
+
+      // An agent that calls twice gets the ticket it already opened.
+      const { data: existing } = await db
+        .from("tasks")
+        .select("id,status,external_ref")
+        .eq("parent_id", id)
+        .eq("title", title)
+        .eq("external_ref->>source", "linear")
+        .not("status", "in", OPEN)
+        .limit(1);
+      if (existing?.length) return ok({ task: `CC-${existing[0].id}`, status: existing[0].status, note: "This ticket was already opened." });
+
+      // Approved only by a proven message, on this thread, from someone the inbox trusts with that.
+      const ref = parent.external_ref as { source?: string; inbox_id?: string } | null;
+      let approvedBy: string | null = null;
+      if (start !== false && ref?.source === "email" && ref.inbox_id) {
+        const [{ data: inbox }, { data: messages }] = await Promise.all([
+          db.from("support_inboxes").select("approvers").eq("inbox_id", ref.inbox_id).maybeSingle(),
+          db.from("email_messages").select("from_address").eq("task_id", id).eq("trusted", true),
+        ]);
+        const approvers = ((inbox?.approvers ?? []) as string[]).map((a) => a.trim().toLowerCase());
+        approvedBy = (messages ?? []).map((m) => m.from_address as string).find((a) => approvers.includes(a.toLowerCase())) ?? null;
+      }
+
+      // New until the runner has opened the issue (runner/linear.mjs); it makes approved work ready then.
+      const { data: task, error: insertError } = await db
+        .from("tasks")
+        .insert({
+          title,
+          description,
+          parent_id: id,
+          kind: "agent",
+          status: "new",
+          team_id: parent.team_id,
+          project: parent.project,
+          labels: ((parent.labels ?? []) as string[]).filter((l) => l === "support" || l === "urgent"),
+          priority: priority ?? parent.priority,
+          repo: repo ?? parent.repo,
+          source: "agent",
+          external_ref: { source: "linear", linear_id: crypto.randomUUID(), pending: true, team: linearTeam, start: Boolean(approvedBy) },
+          requested_by: parent.requested_by,
+        })
+        .select("id")
+        .single();
+      if (insertError) return fail(insertError.message);
+      await db.from("task_events").insert([
+        { task_id: id, kind: "note", body: `opened a ticket for the work: CC-${task.id}`, actor: "claude" },
+        { task_id: task.id, kind: "note", body: approvedBy ? `ticket from CC-${id}; ${approvedBy} asked for the work on the thread` : `ticket from CC-${id}; waiting for approval`, actor: "claude" },
+      ]);
+      if (!approvedBy) {
+        const why = start === false ? "Only a ticket was asked for" : "Nobody who can approve work asked for it on the thread";
+        await db.from("notifications").insert({ task_id: task.id, kind: "handoff", body: `A ticket is being opened in Linear for this change. ${why}, so the work starts once you approve it.` });
+      }
+      return ok({
+        task: `CC-${task.id}`,
+        linear: "the issue is opened within a minute",
+        work: approvedBy ? "starts by itself in its own session once the issue is open" : `waits for ${o}'s go-ahead, which has been asked for`,
+      });
     },
   );
 

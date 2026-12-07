@@ -30,6 +30,9 @@ let team, fake;
 const jevCalls = [];
 // What the Worker did in AgentMail: label changes per message, drafts by id, and anything it tried to send.
 const mail = { labels: new Map(), drafts: new Map(), sends: [], messages: new Map() };
+// What the Worker posted to Slack (SLACK_WEBHOOKS points every team at this fake).
+const slack = [];
+const BOSS = `boss@${CLIENT}`;
 
 const ok = ({ data, error }) => {
   assert.equal(error, null, error?.message);
@@ -70,6 +73,10 @@ function startFake() {
       const request = JSON.parse(raw);
       jevCalls.push(request);
       return send(200, { model: request.model, answers: jev(request.state.email.body, request.questions), usage: { input_tokens: 1, output_tokens: 1 } });
+    }
+    if (req.url === "/slack") {
+      slack.push(JSON.parse(raw).text);
+      return send(200, "ok", "text/plain");
     }
     if (/\/attachments\/[^/]+$/.test(req.url)) return send(200, { attachment_id: "att-1", size: PNG.length, download_url: `http://localhost:${FAKE_PORT}/files/shot.png`, expires_at: new Date(Date.now() + 3600e3).toISOString() });
     if (req.url === "/files/shot.png") return send(200, PNG, "image/png");
@@ -212,9 +219,9 @@ async function tool(name, args) {
 
 before(async () => {
   fake = await startFake();
-  team = ok(await db.from("teams").insert({ key: TEAM, name: `Support Test ${run}` }).select().single());
+  team = ok(await db.from("teams").insert({ key: TEAM, name: `Support Test ${run}`, linear_teams: [`S${run}`.toUpperCase()] }).select().single());
   ok(await db.from("repos").insert({ team_id: team.id, name: "upload-tool", path: `/tmp/${TEAM}/upload-tool`, description: "Uploads CSVs of clients" }).select());
-  ok(await db.from("support_inboxes").insert({ inbox_id: INBOX, team_id: team.id, project: null, allowed_domains: [CLIENT] }).select());
+  ok(await db.from("support_inboxes").insert({ inbox_id: INBOX, team_id: team.id, project: null, allowed_domains: [CLIENT], approvers: [BOSS.toUpperCase()] }).select());
 });
 
 after(async () => {
@@ -427,4 +434,80 @@ test("a draft answers the sender and copies in everyone else on the message, but
   assert.deepEqual(draft.to, [msg.from]);
   assert.deepEqual(draft.cc, ["Julie Example <julie@client.example>", "Jerry Vendor <jerry@vendor.example>"]);
   assert.deepEqual(mail.sends, []);
+});
+
+test("a change asked for by an approver gets a ticket whose work starts; anyone else's waits for a go-ahead", async () => {
+  const asked = await send({ from: `Bo Boss <${BOSS}>`, subject: "Overview", text: "Please add the training date to the client overview and start the work." });
+  assert.match(asked.task.description, /open_ticket/);
+  const res = await tool("open_ticket", { id: asked.task.id, title: "Show training date on the client overview", description: "Wanted by Bo.\n\nDone when:\n- [ ] it shows" });
+  assert.equal(res.isError, false, res.text);
+  assert.match(res.text, /starts by itself/);
+  const [ticket] = ok(await db.from("tasks").select("*").eq("parent_id", asked.task.id));
+  // New until the runner opens the issue under this id; `start` is what lets it make the task ready.
+  assert.deepEqual(
+    { kind: ticket.kind, status: ticket.status, labels: ticket.labels, source: ticket.external_ref.source, pending: ticket.external_ref.pending, team: ticket.external_ref.team, start: ticket.external_ref.start },
+    { kind: "agent", status: "new", labels: ["support"], source: "linear", pending: true, team: `S${run}`.toUpperCase(), start: true },
+  );
+  assert.match(ticket.external_ref.linear_id, /^[0-9a-f-]{36}$/);
+  assert.deepEqual(ok(await db.from("notifications").select("id").eq("task_id", ticket.id)), [], "approved work asks nobody");
+  const again = await tool("open_ticket", { id: asked.task.id, title: "Show training date on the client overview", description: "Again" });
+  assert.match(again.text, /already opened/);
+  assert.equal(ok(await db.from("tasks").select("id").eq("parent_id", asked.task.id)).length, 1);
+
+  // Someone the inbox trusts to write in, but not to approve work.
+  const wished = await send({ subject: "Overview", text: "Could the overview show the classification too?" });
+  const waits = await tool("open_ticket", { id: wished.task.id, title: "Show classification on the client overview", description: "Wanted by Dana." });
+  assert.match(waits.text, /waits for/);
+  const [unapproved] = ok(await db.from("tasks").select("*").eq("parent_id", wished.task.id));
+  assert.equal(unapproved.external_ref.start, false);
+  const [note] = ok(await db.from("notifications").select("kind,body").eq("task_id", unapproved.id));
+  assert.equal(note.kind, "handoff");
+  assert.match(note.body, /Nobody who can approve work asked/);
+
+  // An approver's name on mail that doesn't prove it came from them approves nothing.
+  const spoofed = await send({ from: `Bo Boss <${BOSS}>`, text: "Add a column and start the work.", authentication_results: { dmarc: "fail" } });
+  await tool("open_ticket", { id: spoofed.task.id, title: "Add a column", description: "x" });
+  assert.equal(ok(await db.from("tasks").select("external_ref").eq("parent_id", spoofed.task.id))[0].external_ref.start, false);
+
+  // And an approver who asks only for a ticket gets only that.
+  const only = await send({ from: `Bo Boss <${BOSS}>`, text: "Add a ticket for a dark mode, no need to start it." });
+  await tool("open_ticket", { id: only.task.id, title: "Dark mode", description: "x", start: false });
+  assert.equal(ok(await db.from("tasks").select("external_ref").eq("parent_id", only.task.id))[0].external_ref.start, false);
+});
+
+test("a team without Linear has nowhere to open a ticket", async () => {
+  const { task } = await send({ text: "Please add a field." });
+  ok(await db.from("teams").update({ linear_teams: [] }).eq("id", team.id).select());
+  try {
+    const res = await tool("open_ticket", { id: task.id, title: "Add a field", description: "x" });
+    assert.equal(res.isError, true);
+    assert.match(res.text, /no Linear team/);
+  } finally {
+    ok(await db.from("teams").update({ linear_teams: [`S${run}`.toUpperCase()] }).eq("id", team.id).select());
+  }
+});
+
+test("Slack hears of a draft to review and of mail waiting for approval, once each, and not of comments", async () => {
+  const cron = () => fetch(`${BASE}/__scheduled`).then((r) => r.text());
+  await cron(); // whatever earlier tests left
+  slack.length = 0;
+
+  const { task, msg } = await send({ subject: "Coach list", text: "How do I export the list of coaches?" });
+  await tool("draft_reply", { id: task.id, body: "Hi Dana,\n\nUse Export.\n\nThanks" });
+  ok(await db.from("task_events").insert({ task_id: task.id, kind: "agent_log", body: "Answered from the **docs** <admin>.", actor: "claude" }).select());
+  ok(await db.from("tasks").update({ kind: "human", status: "ready" }).eq("id", task.id).select());
+  const waiting = await send({ subject: "Odd report", text: "Maybe something is off with the report, not sure." });
+  await cron();
+
+  const mine = slack.filter((t) => t.includes(`CC-${task.id} `) || t.includes(`CC-${waiting.task.id} `));
+  assert.equal(mine.length, 2, slack.join("\n---\n"));
+  const [draft, held] = mine[0].includes(`CC-${task.id} `) ? mine : [mine[1], mine[0]];
+  assert.match(draft, /^\*Draft reply ready to review and send\* · Support Test/);
+  assert.match(draft, /Question: Coach list\nAnswered from the \*docs\* &lt;admin&gt;\./);
+  assert.ok(draft.includes(`/dashboard/inboxes/${encodeURIComponent(INBOX)}?view=inbox&thread=${msg.thread_id}|Open the thread in AgentMail>`), draft);
+  assert.match(held, /^\*Waiting for your go-ahead\*/);
+  assert.match(held, /Dana Client is waiting for your go-ahead: probably a bug \(45%\)/);
+
+  await cron();
+  assert.equal(slack.filter((t) => t.includes(`CC-${task.id} `)).length, 1, "claimed, so not posted again");
 });

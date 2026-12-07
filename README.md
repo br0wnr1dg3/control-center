@@ -59,6 +59,7 @@ So to chain stages that run themselves, approve them all up front: `add_task(rea
 | `answer_task` | Answer from any surface (→ `ready`, runner resumes) |
 | `add_human_task` | Agent hands a step to you as a subtask on today's list |
 | `draft_reply` | Agent saves a reply to a support email as a draft for a person to send (never sends) |
+| `open_ticket` | Agent opens a Linear issue, and a task for the work, for a change a support email asked for |
 | `plan_today` | Set today's list |
 | `list_inbox` / `mark_inbox_read` | Notifications: questions, comments, hand-offs, finished work |
 | `list_teams` / `get_team` | Teams and projects; a team's briefing, repos and project specs |
@@ -113,13 +114,17 @@ The same webhook as email capture delivers the message; any inbox listed in `sup
 | from anyone else, or failing DKIM/DMARC | **New**, labelled `unverified-sender`: a person decides |
 | not judged confidently, or Jev is unreachable or has no key | **New**, labelled `needs-triage` |
 
-The task's description carries a playbook for its kind. A bug: triage read-only, post findings, draft the reply, then fix it in a pull request if the cause is clear and the change is small and safe (never migrations, sign-in, billing or client data). A question: answer from the code and data. Anything else: do the read-only part, hand changes to a person. The agent then hands the task back (`kind: human`, Ready) for someone to review the draft; commenting on the task sends it back to the agent, and a new `draft_reply` replaces the old draft.
+The task's description carries a playbook for its kind. A bug: triage read-only, post findings, draft the reply, then fix it in a pull request if the cause is clear and the change is small and safe (never migrations, sign-in, billing or client data). A question: answer from the code and data. A request for a change to an app: work out what it involves, then open a ticket (below). Any other request: do the read-only part, hand changes to a person. The agent then hands the task back (`kind: human`, Ready) for someone to review the draft; commenting on the task sends it back to the agent, and a new `draft_reply` replaces the old draft.
 
 The thread is the task's `external_ref` (`{source: "email", id: <thread id>, inbox_id, message_id}`), so the runner tells the agent the email is someone else's words, and a later message on the thread joins the same task as a comment. From an allowed sender that comment is typed into the agent's session (`task_comments.for_agent`), and wakes a task the agent had finished; from anyone else it only shows on the board. `email_messages` records every message once with what Jev said.
 
+**Tickets.** A change to an app isn't made in the email's own session. The agent calls `open_ticket`, which makes a sub-task for the work with `external_ref` `{source: "linear", linear_id, pending: true, team, start}`, and the runner (which holds the Linear credentials) opens an issue under that id in the team's first Linear team, delegated to the app. From then on it is a delegated issue like any other: the work runs in its own session and worktree, and its comments, questions and pull request are reported on the issue (see [Linear](#linear-runnerlinearmjs)). The task is held as New until the issue exists. It then becomes Ready by itself only if a proven message on that thread came from someone in the inbox's `approvers`; anyone else's ticket, or one asked for without the work (`start: false`), has its issue and waits in New with a note in the inbox. A ready agent task runs with permissions skipped, so `approvers` is the list of people whose email can start code work: keep it short. A team with no Linear team set gets no ticket, and the agent hands the change to a person instead.
+
+**Hearing about it.** A thread that waits in New for approval puts a note in the inbox, as a hand-back for review does, and both are announced in Slack if that's set up (see [Slack](#slack-mcpsrcslackts)).
+
 Setting one up:
 
-1. Add the inbox: `insert into support_inboxes (inbox_id, team_id, project, allowed_domains) select 'support@client.example', id, 'Support', '{client.example}' from teams where key = 'acme';` (`allowed_senders` for single addresses; `auto_start = false` makes every thread wait in New).
+1. Add the inbox: `insert into support_inboxes (inbox_id, team_id, project, allowed_domains) select 'support@client.example', id, 'Support', '{client.example}' from teams where key = 'acme';` (`allowed_senders` for single addresses; `auto_start = false` makes every thread wait in New; `approvers` are the addresses whose request for a change starts the work, empty by default).
 2. Point an AgentMail webhook for that inbox (`message.received`) at `/hooks/agentmail`. If it isn't the capture inbox's webhook, put its secret in `SUPPORT_WEBHOOK_SECRET`, and if the inbox is in another AgentMail account, its key in `SUPPORT_AGENTMAIL_API_KEY`. A key that can read messages is enough: give it no send permission.
 3. `wrangler secret put TYPESAFE_API_KEY`.
 
@@ -234,6 +239,18 @@ The payload is a snapshot from when the event happened. `task.created` for a job
 
 MCP tools: `add_webhook`, `list_webhooks`, `test_webhook`, `pause_webhook`, `resume_webhook`, `delete_webhook`.
 
+## Slack (`mcp/src/slack.ts`)
+
+What lands in the inbox for the owner to act on is also posted to a Slack channel: a hand-back (a draft reply waiting to be sent, with a link to its thread in AgentMail, or work an agent has done its part of), a task waiting for approval, an agent's question and a stalled session. Comments and finished tasks stay in the app. Triggers already write these as `notifications` whichever client caused them, so the Worker's cron only claims the new ones each minute (`claim_slack_notifications`) and posts them; a post that fails is logged, not retried. It is one-way: nothing in Slack acts on a task.
+
+Set it up with an [incoming webhook](https://api.slack.com/messaging/webhooks) per channel and one secret, JSON from team key to webhook URL, with `"*"` for every team not named:
+
+```sh
+npx wrangler secret put SLACK_WEBHOOKS   # {"acme": "https://hooks.slack.com/services/...", "*": "https://hooks.slack.com/services/..."}
+```
+
+Without the secret nothing is claimed, so turning it on later announces nothing old. The URL is a secret: anyone holding it can post to that channel.
+
 ## Linear (`runner/linear.mjs`)
 
 Delegate a Linear issue to the Control Center app and it becomes an agent's task; what the agent does goes back to the issue, so nobody copies updates across. The runner checks Linear every `CC_LINEAR_MINUTES` (3).
@@ -256,6 +273,8 @@ Comments from the owner, reviewers and the owner's own Claude sessions (author `
 - **Taken back** (delegate removed, or the issue closed): a task that's `new` or hasn't started is cancelled; a running session carries on and the inbox is told once.
 - **Outbound webhooks:** these tasks have an `external_ref`, so a team's webhooks with scope `external` fire for them too, including the assigned-issue tasks below.
 - **Assigned issues** (optional, off by default): set a team's "Also show issues assigned to" to an email and that person's open, undelegated issues appear as human tasks on Today. They report nothing back. Ticking one off doesn't touch Linear; one that closes or moves to someone else in Linear is cancelled here.
+
+**Going out.** A task made with `external_ref.pending` (the `open_ticket` tool) has no issue yet. The runner opens one under the task's `linear_id`, so a second try or a second runner finds the first one's issue instead of making another, delegates it to the app, and takes `pending` off; approved work (`start`) becomes `ready` at that moment. If the issue can't be opened the task waits, the inbox hears once, and it is tried again on each poll.
 
 **Not yet:** replies written on the Linear issue aren't read, so questions are answered on the board. Webhooks for instant pickup and Linear's agent session panel are phase 2.
 

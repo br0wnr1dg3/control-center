@@ -1,0 +1,96 @@
+// Slack: what lands in the owner's inbox to review is also announced in a channel. A hand-back (a draft
+// reply waiting to be sent, or work an agent finished its part of), a task waiting for approval, an
+// agent's question and a stalled session; comments and finished tasks stay in the app.
+//
+// Triggers already write those as notifications, whichever client caused them, so this only reads
+// them: every minute the Worker's cron claims the new ones and posts each to its team's incoming
+// webhook. SLACK_WEBHOOKS (a secret: anyone holding a webhook URL can post with it) is JSON from team
+// key to URL, with "*" for every team not named: {"acme": "https://hooks.slack.com/services/...", "*": "..."}.
+// Without it nothing is claimed. A message is one-way: nothing in Slack acts on the task.
+
+import { serviceClient } from "./webhooks";
+
+type SlackEnv = Env & { SLACK_WEBHOOKS?: string; AGENTMAIL_CONSOLE_URL?: string };
+
+type Claimed = {
+  id: number;
+  kind: "handoff" | "question" | "stalled";
+  body: string;
+  task_id: number;
+  title: string;
+  status: string;
+  team_key: string | null;
+  team_name: string | null;
+  draft_inbox: string | null;
+  draft_thread: string | null;
+};
+
+const BODY_MAX = 600;
+const AGENTMAIL_CONSOLE = "https://console.agentmail.to";
+
+// http only to this machine, for the tests' fake.
+const allowed = (url: unknown): url is string => typeof url === "string" && /^(https:\/\/hooks\.slack\.com\/|http:\/\/(localhost|127\.0\.0\.1)[:/])/.test(url);
+
+function webhooks(env: SlackEnv): Record<string, string> {
+  if (!env.SLACK_WEBHOOKS) return {};
+  try {
+    const parsed = JSON.parse(env.SLACK_WEBHOOKS) as Record<string, unknown>;
+    return Object.fromEntries(Object.entries(parsed).filter((e): e is [string, string] => allowed(e[1])).map(([k, v]) => [k.toLowerCase(), v]));
+  } catch {
+    console.error("slack: SLACK_WEBHOOKS isn't JSON");
+    return {};
+  }
+}
+
+// Slack's own escaping, then the two bits of Markdown the board's text mostly uses.
+const escape = (text: string) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const mrkdwn = (text: string) => escape(text).replace(/\*\*(.+?)\*\*/g, "*$1*").replace(/^&gt; ?/gm, "> ");
+
+export function slackMessage(n: Claimed, env: Pick<SlackEnv, "AGENTMAIL_CONSOLE_URL"> = {}) {
+  const draft = n.kind === "handoff" && n.draft_inbox && n.draft_thread;
+  const what =
+    n.kind === "question" ? "An agent needs your answer"
+    : n.kind === "stalled" ? "A session stalled"
+    : draft ? "Draft reply ready to review and send"
+    : n.status === "new" ? "Waiting for your go-ahead"
+    : "Handed to you";
+  const body = n.body.trim() === n.title.trim() ? "" : n.body.trim();
+  const lines = [
+    `*${what}*${n.team_name ? ` · ${escape(n.team_name)}` : ""}`,
+    `CC-${n.task_id} ${escape(n.title)}`,
+    ...(body ? [mrkdwn(body.length > BODY_MAX ? `${body.slice(0, BODY_MAX)}…` : body)] : []),
+    ...(draft
+      ? [`<${env.AGENTMAIL_CONSOLE_URL || AGENTMAIL_CONSOLE}/dashboard/inboxes/${encodeURIComponent(n.draft_inbox!)}?view=inbox&thread=${encodeURIComponent(n.draft_thread!)}|Open the thread in AgentMail>`]
+      : []),
+  ];
+  return { text: lines.join("\n"), unfurl_links: false };
+}
+
+export async function announce(env: SlackEnv) {
+  const urls = webhooks(env);
+  if (!Object.keys(urls).length) return 0;
+  const { data, error } = await serviceClient(env).rpc("claim_slack_notifications", { p_limit: 20 });
+  if (error) {
+    console.error("slack: claim failed:", error.message);
+    return 0;
+  }
+  let sent = 0;
+  for (const n of (data ?? []) as Claimed[]) {
+    const url = urls[(n.team_key ?? "").toLowerCase()] ?? urls["*"];
+    if (!url) continue;
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        signal: AbortSignal.timeout(10_000),
+        body: JSON.stringify(slackMessage(n, env)),
+      });
+      await res.body?.cancel();
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      sent++;
+    } catch (err) {
+      console.error(`slack: CC-${n.task_id} notification ${n.id} not posted:`, (err as Error).message);
+    }
+  }
+  return sent;
+}

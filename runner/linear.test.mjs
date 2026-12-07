@@ -85,12 +85,27 @@ const server = createServer((req, res) => {
       if (!i) return send({ errors: [{ message: "Entity not found: Issue" }] });
       return send({ data: { viewer: { id: VIEWER }, issue: { state: state(i.state), delegate: i.delegate ? { id: i.delegate } : null, team: { states: { nodes: STATES } } } } });
     }
+    if (name === "Team") {
+      return send({ data: { viewer: { id: VIEWER }, teams: { nodes: variables.key === "TST" ? [{ id: "team-tst" }] : [] } } });
+    }
+    if (name === "IssueCreate") {
+      const { id, title, description, delegateId } = variables.input;
+      if (issues.has(id)) return send({ errors: [{ message: "Entity with this id already exists" }] });
+      const i = { id, identifier: `TST${stamp % 100000}-${++counter}`, title, description, team: "TST", state: "todo", delegate: delegateId ?? null, history: [] };
+      issues.set(id, i);
+      return send({ data: { issueCreate: { issue: { id, identifier: i.identifier, url: `https://linear.example/${i.identifier}` } } } });
+    }
+    if (name === "IssueRef") {
+      const i = issues.get(variables.id);
+      if (!i) return send({ errors: [{ message: "Entity not found: Issue" }] });
+      return send({ data: { issue: { id: i.id, identifier: i.identifier, url: `https://linear.example/${i.identifier}` } } });
+    }
     if (name === "IssueUpdate") {
       const i = issues.get(variables.id);
       if (variables.input.stateId) i.state = variables.input.stateId;
       if ("delegateId" in variables.input) {
         i.delegate = variables.input.delegateId;
-        record(i, null, null); // the app took itself off
+        record(i, null, null); // the app took itself off, or (a new issue) put itself on
       }
       return send({ data: { issueUpdate: { success: true } } });
     }
@@ -163,6 +178,67 @@ beforeEach(async () => {
   historyLookups = 0;
   await db(`tasks?team_id=eq.${team.id}`, { method: "DELETE" });
   await db(`teams?id=eq.${team.id}`, { method: "PATCH", body: { linear_assignee: null, linear_done_state: null, linear_review_state: null, linear_approvers: [OWNER.email], linear_post_progress: false } });
+});
+
+// ---------- Issues opened from here ----------
+
+// What open_ticket leaves for the runner.
+async function ticket({ start = true, team: key = "TST", ...fields } = {}) {
+  const linear_id = crypto.randomUUID();
+  const [t] = await db("tasks", { method: "POST", body: {
+    title: "Show the training date", description: "On the client overview.", kind: "agent", status: "new", priority: 3, team_id: team.id, source: "agent",
+    external_ref: { source: "linear", linear_id, pending: true, team: key, start }, ...fields,
+  } });
+  return t;
+}
+const reread = async (t) => (await db(`tasks?id=eq.${t.id}&select=*`))[0];
+
+test("a task that asks for an issue gets one, delegated to the app, and approved work starts", async () => {
+  const approved = await ticket();
+  const waiting = await ticket({ start: false });
+  assert.equal(await linear.openIssues(db), 2);
+
+  const made = issues.get(approved.external_ref.linear_id);
+  assert.deepEqual([made.title, made.description, made.delegate], ["Show the training date", "On the client overview.", VIEWER]);
+  let t = await reread(approved);
+  assert.equal(t.status, "ready");
+  assert.deepEqual([t.external_ref.id, t.external_ref.url, t.external_ref.pending], [made.identifier, `https://linear.example/${made.identifier}`, undefined]);
+  assert.equal((await reread(waiting)).status, "new", "nobody approved it, so it has its issue and waits");
+
+  // From here it is a delegated issue like any other: one task, not cancelled, reporting back.
+  assert.equal(await linear.openIssues(db), 0);
+  await poll();
+  assert.equal(await countOf(made), 1);
+  assert.deepEqual([(await reread(approved)).status, (await reread(waiting)).status], ["ready", "new"]);
+  await patch(approved.id, { status: "in_progress" });
+  await drain();
+  assert.equal(made.state, "doing");
+});
+
+test("a task still waiting for its issue isn't taken for one whose delegation was withdrawn", async () => {
+  const t = await ticket({ team: "NOPE" });
+  await poll();
+  assert.equal((await reread(t)).status, "new");
+});
+
+test("a second try finds the issue the first one made instead of making another", async () => {
+  const t = await ticket();
+  issues.set(t.external_ref.linear_id, { id: t.external_ref.linear_id, identifier: "TST-made", title: t.title, team: "TST", state: "todo", delegate: null, history: [] });
+  assert.equal(await linear.openIssues(db), 1);
+  assert.equal(issues.size, 1);
+  assert.equal(issues.get(t.external_ref.linear_id).delegate, VIEWER);
+  assert.deepEqual([(await reread(t)).status, (await reread(t)).external_ref.id], ["ready", "TST-made"]);
+});
+
+test("an issue that can't be opened leaves the task waiting and tells the owner once", async () => {
+  const t = await ticket({ team: "NOPE" });
+  assert.equal(await linear.openIssues(db), 0);
+  assert.equal(await linear.openIssues(db), 0, "left for the next poll");
+  assert.equal(await linear.openIssues(db, undefined, true), 0);
+  const told = await db(`task_comments?task_id=eq.${t.id}&select=body,author_name`);
+  assert.equal(told.length, 1);
+  assert.match(told[0].body, /couldn't be opened.*no Linear team NOPE/);
+  assert.deepEqual([(await reread(t)).status, (await reread(t)).external_ref.pending], ["new", true]);
 });
 
 // ---------- In ----------
