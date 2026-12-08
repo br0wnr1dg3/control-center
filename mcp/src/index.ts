@@ -6,6 +6,7 @@ import { handleAgentMail, type EmailEnv } from "./email";
 import { handleInbound } from "./inbound";
 import { handleReview, type ReviewEnv } from "./review";
 import { handleReviewList } from "./review-list";
+import { announceReports, handlePrReport } from "./pr-report";
 import { guarded, logThrown } from "./review-shared";
 import { announce } from "./slack";
 import { buildServer } from "./tools";
@@ -67,7 +68,8 @@ const authHandler = {
     const review = await guarded(request, async () =>
       (await handleReview(request, env as unknown as ReviewEnv)) ??
       (await handleBatch(request, env as unknown as ReviewEnv)) ??
-      (await handleReviewList(request, env as unknown as ReviewEnv)));
+      (await handleReviewList(request, env as unknown as ReviewEnv)) ??
+      (await handlePrReport(request, env as unknown as ReviewEnv)));
     if (review) return review;
     if (url.pathname !== "/authorize") return new Response("Not found", { status: 404 });
 
@@ -142,6 +144,6 @@ export default {
   // Awaited rather than waitUntil, so a failed run shows as failed in the cron's event log.
   scheduled: async (event, env) => {
     // Slack's failures are its own: they mustn't make the webhook run look failed, or hold it up.
-    await Promise.all([runWebhookCron(env, event.scheduledTime), announce(env).catch((err) => console.error("slack:", err))]);
+    await Promise.all([runWebhookCron(env, event.scheduledTime), announce(env).catch((err) => console.error("slack:", err)), announceReports(env).catch((err) => console.error("slack:", err))]);
   },
 } satisfies ExportedHandler<Env>;

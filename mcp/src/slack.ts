@@ -10,7 +10,7 @@
 
 import { serviceClient } from "./webhooks";
 
-type SlackEnv = Env & { SLACK_WEBHOOKS?: string; AGENTMAIL_CONSOLE_URL?: string };
+export type SlackEnv = Env & { SLACK_WEBHOOKS?: string; AGENTMAIL_CONSOLE_URL?: string };
 
 type Claimed = {
   id: number;
@@ -31,7 +31,7 @@ const AGENTMAIL_CONSOLE = "https://console.agentmail.to";
 // http only to this machine, for the tests' fake.
 const allowed = (url: unknown): url is string => typeof url === "string" && /^(https:\/\/hooks\.slack\.com\/|http:\/\/(localhost|127\.0\.0\.1)[:/])/.test(url);
 
-function webhooks(env: SlackEnv): Record<string, string> {
+export function slackWebhooks(env: SlackEnv): Record<string, string> {
   if (!env.SLACK_WEBHOOKS) return {};
   try {
     const parsed = JSON.parse(env.SLACK_WEBHOOKS) as Record<string, unknown>;
@@ -66,8 +66,26 @@ export function slackMessage(n: Claimed, env: Pick<SlackEnv, "AGENTMAIL_CONSOLE_
   return { text: lines.join("\n"), unfurl_links: false };
 }
 
+// A post that fails is logged and not retried: what it announced is still in the app.
+export async function postToSlack(url: string, message: { text: string }, what: string) {
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      signal: AbortSignal.timeout(10_000),
+      body: JSON.stringify(message),
+    });
+    await res.body?.cancel();
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return true;
+  } catch (err) {
+    console.error(`slack: ${what} not posted:`, (err as Error).message);
+    return false;
+  }
+}
+
 export async function announce(env: SlackEnv) {
-  const urls = webhooks(env);
+  const urls = slackWebhooks(env);
   if (!Object.keys(urls).length) return 0;
   const { data, error } = await serviceClient(env).rpc("claim_slack_notifications", { p_limit: 20 });
   if (error) {
@@ -78,19 +96,7 @@ export async function announce(env: SlackEnv) {
   for (const n of (data ?? []) as Claimed[]) {
     const url = urls[(n.team_key ?? "").toLowerCase()] ?? urls["*"];
     if (!url) continue;
-    try {
-      const res = await fetch(url, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        signal: AbortSignal.timeout(10_000),
-        body: JSON.stringify(slackMessage(n, env)),
-      });
-      await res.body?.cancel();
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      sent++;
-    } catch (err) {
-      console.error(`slack: CC-${n.task_id} notification ${n.id} not posted:`, (err as Error).message);
-    }
+    if (await postToSlack(url, slackMessage(n, env), `CC-${n.task_id} notification ${n.id}`)) sent++;
   }
   return sent;
 }

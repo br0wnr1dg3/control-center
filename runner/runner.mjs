@@ -61,6 +61,8 @@ const CONFIG = {
   // from this hour (local time) on weekdays. PRs linked from tasks older than this many days are left out.
   dailyReviewHour: Number(process.env.CC_PR_REVIEW_HOUR ?? 18),
   dailyReviewDays: Number(process.env.CC_PR_REVIEW_DAYS ?? 60),
+  // The evening's report of merged and open PRs waits this many hours for the review session to finish.
+  reportWaitHours: Number(process.env.CC_PR_REPORT_WAIT_HOURS ?? 3),
 };
 const TASKS_DIR = join(CONFIG.home, "tasks");
 // Whose board this is, as agent prompts name them (CC_OWNER_NAME; neutral when unset).
@@ -1238,8 +1240,124 @@ export async function queueDailyReviews({ now = new Date(), prInfo = ghPr, repoB
   return queued;
 }
 
+// ---------- The evening PR report ----------
+//
+// What the owner reads instead of asking: every PR merged in the team's repos since the last report, and
+// every one still open, whoever opened it and whichever project its task is in. The Worker posts it to
+// Slack and serves the page where "Merge it" queues a pr-review task (mcp/src/pr-report.ts).
+
+const reported = new Map(); // team id -> the day its report was settled on this machine
+
+const ghSlug = (url) => /github\.com\/([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/i.exec(url ?? "")?.[1] ?? null;
+
+const FAILED = ["FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"];
+const PASSED = ["SUCCESS", "NEUTRAL", "SKIPPED"];
+
+// gh's statusCheckRollup as one word. A check run has a conclusion once it's finished; a commit status has a state.
+export function checksOf(rollup) {
+  if (!rollup?.length) return "none";
+  const states = rollup.map((c) => (c.conclusion || c.state || "").toUpperCase());
+  if (states.some((s) => FAILED.includes(s))) return "failing";
+  return states.every((s) => PASSED.includes(s)) ? "passing" : "running";
+}
+
+async function ghRepoPrs(slug, since) {
+  const json = async (args) => JSON.parse((await run("gh", args)).stdout);
+  const [open, merged, repo] = await Promise.all([
+    json(["pr", "list", "-R", slug, "--state", "open", "--limit", "100", "--json", "number,title,url,baseRefName,isDraft,createdAt,statusCheckRollup"]),
+    json(["pr", "list", "-R", slug, "--state", "merged", "--limit", "100", "--search", `merged:>=${since}`, "--json", "number,title,url,baseRefName,mergedAt"]),
+    json(["repo", "view", slug, "--json", "defaultBranchRef"]),
+  ]);
+  return { open, merged, defaultBranch: repo.defaultBranchRef?.name ?? null };
+}
+
+// The task a PR came from: the oldest one that links it.
+function prTasks(tasks) {
+  const byUrl = new Map();
+  for (const t of [...tasks].sort((a, b) => a.id - b.id)) {
+    if (t.status === "cancelled") continue;
+    for (const link of t.links ?? []) {
+      const m = PR_URL.exec(link.url ?? "");
+      if (m && !byUrl.has(m[0].toLowerCase())) byUrl.set(m[0].toLowerCase(), t.id);
+    }
+  }
+  return byUrl;
+}
+
+export async function writeDailyReports({ now = new Date(), repoPrs = ghRepoPrs, config = CONFIG } = {}) {
+  const weekday = now.getDay() >= 1 && now.getDay() <= 5;
+  if (!weekday || now.getHours() < config.dailyReviewHour) return [];
+  const day = now.toLocaleDateString("en-CA");
+  const projects = await db("projects?pr_review=eq.daily&team_id=not.is.null&select=team_id");
+  const written = [];
+  for (const teamId of new Set(projects.map((p) => p.team_id))) {
+    if (reported.get(teamId) === day) continue;
+    const [existing] = await db(`pr_reports?team_id=eq.${teamId}&day=eq.${day}&select=id`);
+    if (existing) {
+      reported.set(teamId, day);
+      continue;
+    }
+    // What the review merges tonight belongs in tonight's report, so wait for it, but not all night.
+    const [batch] = await db(`tasks?team_id=eq.${teamId}&labels=cs.{pr-review-batch}&scheduled_on=eq.${day}&select=id,status`);
+    const reviewing = batch && ["ready", "in_progress"].includes(batch.status);
+    if (reviewing && now.getHours() < config.dailyReviewHour + config.reportWaitHours) continue;
+
+    const [last] = await db(`pr_reports?team_id=eq.${teamId}&order=day.desc&limit=1&select=created_at`);
+    const week = now.getTime() - 7 * 86400000;
+    const since = new Date(last ? Math.max(Date.parse(last.created_at), week) : now.getTime() - 86400000).toISOString().replace(/\.\d+Z$/, "Z");
+    const linkedSince = new Date(now.getTime() - config.dailyReviewDays * 86400000).toISOString();
+    const [tasks, repos] = await Promise.all([
+      db(`tasks?team_id=eq.${teamId}&created_at=gte.${linkedSince}&select=id,status,links`),
+      db(`repos?team_id=eq.${teamId}&hidden=eq.false&github_url=not.is.null&select=path,github_url`),
+    ]);
+    const from = prTasks(tasks);
+    const items = [];
+    const seen = new Set();
+    for (const repo of repos) {
+      const slug = ghSlug(repo.github_url);
+      if (!slug || seen.has(slug.toLowerCase())) continue;
+      seen.add(slug.toLowerCase());
+      try {
+        const { open, merged, defaultBranch } = await repoPrs(slug, since);
+        const common = (pr) => ({ repo: slug, number: pr.number, url: pr.url, title: pr.title, base: pr.baseRefName, task: from.get(pr.url.toLowerCase()) ?? null });
+        for (const pr of merged) items.push({ ...common(pr), state: "merged", merged_at: pr.mergedAt });
+        for (const pr of open) {
+          items.push({
+            ...common(pr),
+            state: "open",
+            draft: Boolean(pr.isDraft),
+            checks: checksOf(pr.statusCheckRollup),
+            opened_at: pr.createdAt,
+            local: repo.path ?? null,
+            // Production branches are the owner's to merge, as in the evening review.
+            mergeable: !pr.isDraft && Boolean(repo.path) && Boolean(defaultBranch) && pr.baseRefName !== defaultBranch,
+          });
+        }
+      } catch (err) {
+        log(`pr report: couldn't read ${slug}: ${err.message.split("\n")[0]}`);
+      }
+    }
+    reported.set(teamId, day);
+    if (!items.length) continue; // nothing merged, nothing open: nothing to say
+    let notes = null;
+    if (batch) {
+      const [done] = await db(`task_events?task_id=eq.${batch.id}&kind=eq.status&body=like.done:*&order=id.desc&limit=1&select=body`);
+      notes = done ? done.body.replace(/^done:\s*/, "") : reviewing ? "The evening review was still running when this report was written." : null;
+    }
+    try {
+      const [report] = await db("pr_reports", { method: "POST", body: { team_id: teamId, day, items, notes } });
+      written.push(report);
+      log(`wrote the evening PR report for team ${teamId}: ${items.filter((i) => i.state === "merged").length} merged, ${items.filter((i) => i.state === "open").length} open`);
+    } catch (err) {
+      if (!/23505|duplicate key/.test(err.message)) throw err; // another runner wrote it first
+    }
+  }
+  return written;
+}
+
 export async function tick() {
   await queueDailyReviews().catch((err) => log("daily review:", err.message));
+  await writeDailyReports().catch((err) => log("pr report:", err.message));
   const tasks = await agentTasks();
   // priority 0 means none, so sort urgent (1) .. low (4) first and none last.
   // Within a priority, finish what has been started (review fixes) before a new edit.

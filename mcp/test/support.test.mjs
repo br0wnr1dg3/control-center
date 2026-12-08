@@ -511,3 +511,23 @@ test("Slack hears of a draft to review and of mail waiting for approval, once ea
   await cron();
   assert.equal(slack.filter((t) => t.includes(`CC-${task.id} `)).length, 1, "claimed, so not posted again");
 });
+
+test("Slack hears of the evening PR report once, with its link", async () => {
+  const cron = () => fetch(`${BASE}/__scheduled`).then((r) => r.text());
+  const item = (number, extra) => ({ repo: "acme/app", number, url: `https://github.com/acme/app/pull/${number}`, title: `Change <${number}>`, base: "staging", task: null, ...extra });
+  const [report] = ok(
+    await db
+      .from("pr_reports")
+      .insert({ team_id: team.id, day: "2030-01-10", items: [item(1, { state: "merged" }), item(2, { state: "open", checks: "failing", mergeable: true })] })
+      .select(),
+  );
+  slack.length = 0;
+  await cron();
+  const mine = slack.filter((t) => t.includes(report.token));
+  assert.equal(mine.length, 1, slack.join("\n---\n"));
+  assert.match(mine[0], /^\*Evening PR report\* · Support Test[^\n]*\n\*Merged \(1\)\*\n• <https:\/\/github\.com\/acme\/app\/pull\/1\|app #1> Change &lt;1&gt;\n\*Still open \(1\)\*/);
+  assert.match(mine[0], /app #2> Change &lt;2&gt; \(checks failing, into staging\)/);
+  assert.ok(mine[0].includes(`/prs/${TEAM}/${report.token}|Open the report to merge any of them>`), mine[0]);
+  await cron();
+  assert.equal(slack.filter((t) => t.includes(report.token)).length, 1, "claimed, so not posted again");
+});
