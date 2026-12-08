@@ -663,6 +663,32 @@ test("a review that runs late doesn't hold the report up all night, and a quiet 
   assert.equal((await reports()).length, before + 1);
 });
 
+test("a team can name the repos its evenings cover", async () => {
+  const repos = [{ name: "App" }, { name: "site" }];
+  assert.deepEqual(runner.prRepos({ pr_repos: [] }, repos), repos);
+  assert.deepEqual(runner.prRepos({ pr_repos: [" app "] }, repos), [{ name: "App" }]);
+
+  const project = await dailyProject();
+  const [kept, other] = [`acme/kept-${stamp}`, `acme/other-${stamp}`];
+  for (const slug of [kept, other]) {
+    await db("repos", { method: "POST", body: { team_id: team.id, name: slug.split("/")[1], path: `/tmp/${slug.split("/")[1]}`, github_url: `https://github.com/${slug}` } });
+  }
+  await task({ project, status: "done", links: [pr(31, kept), pr(32, other)] });
+  await db(`teams?id=eq.${team.id}`, { method: "PATCH", body: { pr_repos: [`kept-${stamp}`] } });
+  try {
+    const day = nextThursday();
+    const [queued] = await runner.queueDailyReviews({ prInfo: fakeGh(), repoBase: fakeBase, config, now: at(day, 18) });
+    assert.match(queued.description, /pull\/31:/);
+    assert.doesNotMatch(queued.description, /pull\/32:/);
+    await db(`tasks?id=eq.${queued.id}`, { method: "PATCH", body: { status: "done" } });
+    const calls = [];
+    await runner.writeDailyReports({ repoPrs: fakeRepoPrs(calls), config: { ...config, reportWaitHours: 3 }, now: at(day, 19) });
+    assert.deepEqual(calls.map((c) => c.slug), [kept]);
+  } finally {
+    await db(`teams?id=eq.${team.id}`, { method: "PATCH", body: { pr_repos: [] } });
+  }
+});
+
 test("daily projects' sessions open the PR and leave the merging to the evening", () => {
   const text = runner.codeChanges({ id: 7, labels: [] }, { base: "staging" }, { name: "Eng", pr_review: "daily" });
   assert.match(text, /--base staging/);

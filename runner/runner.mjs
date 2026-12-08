@@ -1176,6 +1176,12 @@ async function ghPr(pr) {
   return JSON.parse(stdout);
 }
 
+// A team's repos the evening review and report cover: the ones teams.pr_repos names, or all of them.
+export const prRepos = (team, repos) => {
+  const named = (team?.pr_repos ?? []).map((n) => n.trim().toLowerCase()).filter(Boolean);
+  return named.length ? repos.filter((r) => named.includes(r.name.toLowerCase())) : repos;
+};
+
 const dailyQueued = new Map(); // team id -> the day its evening review was looked at on this machine
 
 // From dailyReviewHour on weekdays, queue each daily team's review of its open PRs, if it has any. The
@@ -1196,16 +1202,19 @@ export async function queueDailyReviews({ now = new Date(), prInfo = ghPr, repoB
     const names = projects.filter((p) => p.team_id === teamId).map((p) => `"${p.name.replace(/"/g, '\\"')}"`);
     const since = new Date(now.getTime() - config.dailyReviewDays * 86400000).toISOString();
     const [[team], tasks, repos] = await Promise.all([
-      db(`teams?id=eq.${teamId}&select=id,name,base_branch`),
+      db(`teams?id=eq.${teamId}&select=id,name,base_branch,pr_repos`),
       db(`tasks?team_id=eq.${teamId}&project=in.(${encodeURIComponent(names.join(","))})&created_at=gte.${since}&select=id,kind,status,links`),
-      db(`repos?team_id=eq.${teamId}&select=path,github_url,base_branch`),
+      db(`repos?team_id=eq.${teamId}&select=name,path,github_url,base_branch`),
     ]);
+    const covered = prRepos(team, repos);
+    const found = (pr) => covered.find((r) => r.github_url?.toLowerCase().replace(/\.git$|\/$/g, "").endsWith(`github.com/${pr.repo.toLowerCase()}`));
     const open = [];
     for (const pr of linkedPrs(tasks)) {
+      if (team.pr_repos?.length && !found(pr)) continue; // a repo the team's evenings leave alone
       try {
         const info = await prInfo(pr);
         if (info.state !== "OPEN" || info.isDraft) continue;
-        const local = repos.find((r) => r.github_url?.toLowerCase().replace(/\.git$|\/$/g, "").endsWith(`github.com/${pr.repo.toLowerCase()}`));
+        const local = found(pr);
         const into = local ? await repoBase(expandHome(local.path), [local.base_branch, team.base_branch]).catch(() => null) : null;
         open.push({ ...pr, ...info, local: local?.path, into });
       } catch (err) {
@@ -1306,14 +1315,15 @@ export async function writeDailyReports({ now = new Date(), repoPrs = ghRepoPrs,
     const week = now.getTime() - 7 * 86400000;
     const since = new Date(last ? Math.max(Date.parse(last.created_at), week) : now.getTime() - 86400000).toISOString().replace(/\.\d+Z$/, "Z");
     const linkedSince = new Date(now.getTime() - config.dailyReviewDays * 86400000).toISOString();
-    const [tasks, repos] = await Promise.all([
+    const [[team], tasks, repos] = await Promise.all([
+      db(`teams?id=eq.${teamId}&select=pr_repos`),
       db(`tasks?team_id=eq.${teamId}&created_at=gte.${linkedSince}&select=id,status,links`),
-      db(`repos?team_id=eq.${teamId}&hidden=eq.false&github_url=not.is.null&select=path,github_url`),
+      db(`repos?team_id=eq.${teamId}&hidden=eq.false&github_url=not.is.null&select=name,path,github_url`),
     ]);
     const from = prTasks(tasks);
     const items = [];
     const seen = new Set();
-    for (const repo of repos) {
+    for (const repo of prRepos(team, repos)) {
       const slug = ghSlug(repo.github_url);
       if (!slug || seen.has(slug.toLowerCase())) continue;
       seen.add(slug.toLowerCase());
