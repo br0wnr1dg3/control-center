@@ -267,7 +267,7 @@ export async function classify(
 
 // ---------- The task ----------
 
-const REPLY_RULES = `Reply only with \`draft_reply\` on this task. It saves a draft in the support inbox that a person reads, edits and sends from there; you never send email and never contact the requester any other way. Write the draft as a plain-text email from the team, in their terms, with no internal detail (file paths, branch names, secrets, other clients' data) and no promise of a date. Where you aren't sure of something, leave it out of the draft and tell the reviewer in a comment instead.
+const REPLY_RULES = `Reply only with \`draft_reply\` on this task. It saves a draft in the support inbox that a person reads, edits and sends from there; you never send email and never contact the requester any other way. Write the draft as a plain-text email from the team, in their terms, with no internal detail (file paths, branch names, secrets, other clients' data) and no promise of a date. Where you aren't sure of something, leave it out of the draft and tell the reviewer in a comment instead. If the reply asks the requester for something you need before the request can be finished, pass \`awaits_reply=true\`.
 
 Keep it brief: these are busy people reading between other things, and the full findings are in your comment, not the email.
 - Open with the answer or the outcome in one or two sentences. No thanks for writing in, no restating their question, no account of how you looked into it.

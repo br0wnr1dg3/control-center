@@ -412,9 +412,10 @@ export function buildServer(env: Env) {
       inputSchema: z.object({
         id: taskId,
         body: z.string().min(1).max(50000).describe("The whole reply as a plain-text email, greeting to sign-off. Brief: the answer first, then short \"- \" lines when there are several points, usually under 120 words. No Markdown beyond those list lines."),
+        awaits_reply: z.boolean().optional().describe("true when the reply asks the requester for something you need before their request can be finished (a screenshot, which client, a choice). Their support ticket then waits on them once the reply is sent, instead of being resolved."),
       }),
     },
-    async ({ id, body }) => {
+    async ({ id, body, awaits_reply }) => {
       const { data: task, error } = await db.from("tasks").select("id,external_ref,requested_by").eq("id", id).maybeSingle();
       if (error) return fail(error.message);
       const ref = task?.external_ref as { source?: string; id?: string; inbox_id?: string; message_id?: string } | null;
@@ -441,7 +442,7 @@ export function buildServer(env: Env) {
       await db.from("email_drafts").update({ status: "superseded" }).eq("task_id", id).eq("status", "draft");
       const { data: draft, error: saveError } = await db
         .from("email_drafts")
-        .insert({ task_id: id, inbox_id: ref.inbox_id, thread_id: ref.id, in_reply_to: ref.message_id, body, agentmail_draft_id: mailDraft })
+        .insert({ task_id: id, inbox_id: ref.inbox_id, thread_id: ref.id, in_reply_to: ref.message_id, body, agentmail_draft_id: mailDraft, awaits_reply: awaits_reply ?? false })
         .select("id,created_at")
         .single();
       if (saveError) return fail(saveError.message);

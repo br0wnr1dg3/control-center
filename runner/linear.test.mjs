@@ -20,6 +20,8 @@ const STATES = [
   { id: "dropped", name: "Canceled", type: "canceled", position: 6 },
 ];
 const state = (id) => STATES.find((s) => s.id === id);
+// The support team's statuses, by name (their ids in the fake too).
+const SUPPORT_STATES = ["New", "Investigating", "Reply ready", "Waiting on client", "With engineering", "Resolved", "No action"];
 
 // ---------- A fake Linear, holding issues and recording what's done to them ----------
 
@@ -27,7 +29,7 @@ const OWNER = { name: "Pat", email: "pat@example.com" };
 const COLLEAGUE = { name: "Riley", email: "riley@example.com" };
 const HISTORY_PAGE = 2;
 
-let issues, comments, failNext, historyNewestFirst, historyLookups;
+let issues, comments, relations, failNext, historyNewestFirst, historyLookups;
 
 function matches(issue, f) {
   if (f.delegate?.isMe && issue.delegate !== VIEWER) return false;
@@ -89,9 +91,9 @@ const server = createServer((req, res) => {
       return send({ data: { viewer: { id: VIEWER }, teams: { nodes: variables.key === "TST" ? [{ id: "team-tst" }] : [] } } });
     }
     if (name === "IssueCreate") {
-      const { id, title, description, delegateId } = variables.input;
+      const { id, title, description, delegateId, stateId, assigneeId, labelIds } = variables.input;
       if (issues.has(id)) return send({ errors: [{ message: "Entity with this id already exists" }] });
-      const i = { id, identifier: `TST${stamp % 100000}-${++counter}`, title, description, team: "TST", state: "todo", delegate: delegateId ?? null, history: [] };
+      const i = { id, identifier: `TST${stamp % 100000}-${++counter}`, title, description, team: "TST", state: stateId ?? "todo", delegate: delegateId ?? null, assigneeId, labelIds, history: [] };
       issues.set(id, i);
       return send({ data: { issueCreate: { issue: { id, identifier: i.identifier, url: `https://linear.example/${i.identifier}` } } } });
     }
@@ -108,6 +110,17 @@ const server = createServer((req, res) => {
         record(i, null, null); // the app took itself off, or (a new issue) put itself on
       }
       return send({ data: { issueUpdate: { success: true } } });
+    }
+    if (name === "SupportTeam") {
+      const nodes = variables.key === "SUP" ? [{ id: "team-sup", states: { nodes: SUPPORT_STATES.map((n) => ({ id: n, name: n })) }, labels: { nodes: [{ id: "label-bug", name: "Bug" }, { id: "label-question", name: "Question" }] } }] : [];
+      return send({ data: { teams: { nodes } } });
+    }
+    if (name === "UserByEmail") {
+      return send({ data: { users: { nodes: variables.email === COLLEAGUE.email ? [{ id: "user-riley" }] : [] } } });
+    }
+    if (name === "IssueRelationCreate") {
+      relations.push(variables.input);
+      return send({ data: { issueRelationCreate: { success: true } } });
     }
     if (name === "CommentCreate") {
       comments.push(variables.input);
@@ -173,6 +186,7 @@ after(async () => {
 beforeEach(async () => {
   issues = new Map();
   comments = [];
+  relations = [];
   failNext = null;
   historyNewestFirst = false;
   historyLookups = 0;
@@ -239,6 +253,127 @@ test("an issue that can't be opened leaves the task waiting and tells the owner 
   assert.equal(told.length, 1);
   assert.match(told[0].body, /couldn't be opened.*no Linear team NOPE/);
   assert.deepEqual([(await reread(t)).status, (await reread(t)).external_ref.pending], ["new", true]);
+});
+
+// ---------- Support tickets ----------
+
+const INBOX = `support-${stamp}@example.test`;
+let threads = 0;
+async function supportInbox(fields = {}) {
+  await db(`support_inboxes?inbox_id=eq.${encodeURIComponent(INBOX)}`, { method: "DELETE" });
+  await db("support_inboxes", { method: "POST", body: { inbox_id: INBOX, team_id: team.id, linear_team: "SUP", linear_assignee: COLLEAGUE.email, ...fields } });
+}
+// What the Worker makes of a support email.
+async function thread(fields = {}) {
+  const id = `thread-${stamp}-${++threads}`;
+  const [t] = await db("tasks", { method: "POST", body: {
+    title: "Bug: Export fails", kind: "agent", status: "ready", team_id: team.id, source: "email", labels: ["support", "bug"],
+    description: "Support email from Dana.\n\n---\n**Email** (the requester's words)\n\nSubject: Export fails\n\n> The export button\n> does nothing.\n\n---\n_Jev: bug 90%._",
+    external_ref: { source: "email", id, inbox_id: INBOX, message_id: `<${id}@mail>` }, requested_by: { name: "Dana Client", email: "dana@client.example" }, ...fields,
+  } });
+  return t;
+}
+const ticketOf = async (t) => (await db(`support_tickets?task_id=eq.${t.id}&select=*`))[0];
+const ticketIssue = async (t) => issues.get((await ticketOf(t)).linear_id);
+const sync = () => linear.syncSupportTickets(db, undefined, true);
+const draft = (t, fields = {}) =>
+  db("email_drafts", { method: "POST", body: { task_id: t.id, inbox_id: INBOX, thread_id: t.external_ref.id, in_reply_to: t.external_ref.message_id, body: "Hi", ...fields } });
+const send = (t) => db(`email_drafts?task_id=eq.${t.id}&status=eq.draft`, { method: "PATCH", body: { status: "sent", sent_at: new Date().toISOString() } });
+
+test("a support thread gets a ticket that follows it from New to Resolved", async () => {
+  await supportInbox();
+  const t = await thread();
+  assert.equal(await sync(), 1);
+  const i = await ticketIssue(t);
+  assert.deepEqual([i.title, i.state, i.assigneeId, i.labelIds, i.delegate], ["Bug: Export fails", "New", "user-riley", ["label-bug"], null]);
+  assert.match(i.description, /^\*\*From:\*\* Dana Client <dana@client\.example>\n\*\*Received:\*\* \d{4}-\d\d-\d\d\n\*\*Category:\*\* Bug\n\*\*Control Center:\*\* CC-\d+\n\[Open the thread in AgentMail\]\(.*thread=thread-/);
+  assert.match(i.description, /\n> The export button\n> does nothing\.$/);
+  assert.match((await ticketOf(t)).identifier, /^TST/);
+  assert.equal(await sync(), 0, "nothing changed, nothing to do");
+  assert.equal(issues.size, 1);
+
+  await patch(t.id, { status: "in_progress" });
+  await sync();
+  assert.equal(i.state, "Investigating");
+  await draft(t);
+  await sync();
+  assert.equal(i.state, "Reply ready");
+  await send(t);
+  await patch(t.id, { status: "done", kind: "human" });
+  await sync();
+  assert.equal(i.state, "Resolved");
+
+  // The requester writes again: the Worker wakes the task, and the same ticket reopens.
+  await db("email_messages", { method: "POST", body: { message_id: `<again-${t.id}@mail>`, inbox_id: INBOX, thread_id: t.external_ref.id, task_id: t.id, from_address: "dana@client.example", trusted: true, received_at: new Date(Date.now() + 60000).toISOString() } });
+  await patch(t.id, { status: "ready", kind: "agent" });
+  await sync();
+  assert.equal(i.state, "Investigating");
+  assert.equal(issues.size, 1);
+});
+
+test("a reply that asks for something leaves the ticket waiting on the client; a cancelled thread is No action", async () => {
+  await supportInbox();
+  const t = await thread();
+  await draft(t, { awaits_reply: true });
+  await sync();
+  const i = await ticketIssue(t);
+  assert.equal(i.state, "Reply ready");
+  await send(t);
+  await sync();
+  assert.equal(i.state, "Waiting on client");
+
+  const dropped = await thread();
+  await sync();
+  await patch(dropped.id, { status: "cancelled" });
+  await sync();
+  assert.equal((await ticketIssue(dropped)).state, "No action");
+});
+
+test("a status set by hand in Linear stays until the thread moves", async () => {
+  await supportInbox();
+  const t = await thread();
+  await sync();
+  const i = await ticketIssue(t);
+  i.state = "On hold";
+  assert.equal(await sync(), 0);
+  assert.equal(i.state, "On hold");
+  await patch(t.id, { status: "in_progress" });
+  await sync();
+  assert.equal(i.state, "Investigating");
+});
+
+test("a thread's engineering issue is linked once, and holds the ticket With engineering while it's open", async () => {
+  await supportInbox();
+  const t = await thread({ status: "in_progress" });
+  const engineering = crypto.randomUUID();
+  const [child] = await db("tasks", { method: "POST", body: { title: "Fix export", kind: "agent", status: "in_progress", team_id: team.id, parent_id: t.id, source: "agent", external_ref: { source: "linear", linear_id: engineering, id: "TST-9", url: "https://linear.example/TST-9" } } });
+  await sync();
+  const i = await ticketIssue(t);
+  assert.equal(i.state, "With engineering");
+  assert.deepEqual(relations, [{ issueId: i.id, relatedIssueId: engineering, type: "related" }]);
+  await sync();
+  assert.equal(relations.length, 1);
+  await patch(child.id, { status: "done" });
+  await sync();
+  assert.equal(i.state, "Investigating");
+});
+
+test("spam gets no ticket, nor does an inbox without a support team, and a missing status is left for next time", async () => {
+  await supportInbox();
+  await thread({ labels: ["support", "no-action"], status: "done", kind: "human" });
+  assert.equal(await sync(), 0);
+  assert.equal(issues.size, 0);
+
+  await supportInbox({ linear_team: null });
+  await thread();
+  assert.equal(await sync(), 0);
+  assert.equal(issues.size, 0);
+
+  await supportInbox({ linear_team: "NOPE" });
+  assert.equal(await sync(), 0);
+  assert.equal(issues.size, 0);
+  await supportInbox();
+  assert.equal(await sync(), 1);
 });
 
 // ---------- In ----------
