@@ -589,6 +589,80 @@ test("an evening with no open PRs queues nothing", async () => {
   assert.equal((await batches()).length, 0);
 });
 
+// ---------- The evening PR report ----------
+
+const reports = () => db(`pr_reports?team_id=eq.${team.id}&order=id&select=*`);
+// What gh would say about a repo.
+const fakeRepoPrs = (calls = []) => async (slug, since) => {
+  calls.push({ slug, since });
+  return {
+    defaultBranch: "main",
+    merged: [{ number: 20, title: "Merged change", url: `https://github.com/${slug}/pull/20`, baseRefName: "staging", mergedAt: "2030-01-10T02:00:00Z" }],
+    open: [
+      { number: 21, title: "Waiting change", url: `https://github.com/${slug}/pull/21`, baseRefName: "staging", isDraft: false, createdAt: "2030-01-09T00:00:00Z", statusCheckRollup: [{ conclusion: "SUCCESS" }] },
+      { number: 22, title: "Promotion", url: `https://github.com/${slug}/pull/22`, baseRefName: "main", isDraft: false, createdAt: "2030-01-09T00:00:00Z", statusCheckRollup: [] },
+      { number: 23, title: "Half done", url: `https://github.com/${slug}/pull/23`, baseRefName: "staging", isDraft: true, createdAt: "2030-01-09T00:00:00Z", statusCheckRollup: [{ status: "IN_PROGRESS", conclusion: "" }] },
+    ],
+  };
+};
+
+test("checksOf reads gh's rollup as one word", () => {
+  assert.equal(runner.checksOf([]), "none");
+  assert.equal(runner.checksOf([{ conclusion: "SUCCESS" }, { state: "SUCCESS" }, { conclusion: "SKIPPED" }]), "passing");
+  assert.equal(runner.checksOf([{ conclusion: "SUCCESS" }, { status: "IN_PROGRESS", conclusion: "" }]), "running");
+  assert.equal(runner.checksOf([{ conclusion: "FAILURE" }, { status: "IN_PROGRESS", conclusion: "" }]), "failing");
+});
+
+test("the evening report lists what merged and what's open, once, after the review has finished", async () => {
+  await dailyProject();
+  const slug = `acme/report-${stamp}`;
+  await db("repos", { method: "POST", body: { team_id: team.id, name: `report-${stamp}`, path: `/tmp/report-${stamp}`, github_url: `https://github.com/${slug}.git` } });
+  await task({ status: "done", links: [pr(21, slug)] }); // in no project: still named as where the PR came from
+  const day = nextThursday();
+  const [batch] = await db("tasks", {
+    method: "POST",
+    body: { title: "Review", kind: "agent", status: "in_progress", team_id: team.id, labels: ["pr-review-batch"], scheduled_on: new Date(2030, 0, day).toLocaleDateString("en-CA"), source: "test" },
+  });
+  const calls = [];
+  const opts = { repoPrs: fakeRepoPrs(calls), config: { ...config, reportWaitHours: 3 } };
+
+  assert.equal((await runner.writeDailyReports({ ...opts, now: at(day, 17) })).length, 0, "before 6pm");
+  assert.equal((await runner.writeDailyReports({ ...opts, now: at(day, 19) })).length, 0, "the review is still running");
+  await db(`tasks?id=eq.${batch.id}`, { method: "PATCH", body: { status: "done" } });
+  await db("task_events", { method: "POST", body: { task_id: batch.id, kind: "status", body: "done: **Merged:** #20. **Held:** none.", actor: "claude" } });
+  const [report] = await runner.writeDailyReports({ ...opts, now: at(day, 19) });
+  assert.ok(report);
+  assert.equal(report.notes, "**Merged:** #20. **Held:** none.");
+  assert.match(calls.at(-1).since, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/);
+
+  const by = Object.fromEntries(report.items.map((i) => [i.number, i]));
+  assert.equal(by[20].state, "merged");
+  assert.deepEqual([by[21].state, by[21].checks, by[21].mergeable, by[21].local], ["open", "passing", true, `/tmp/report-${stamp}`]);
+  assert.equal(typeof by[21].task, "number");
+  assert.equal(by[22].mergeable, false, "into the default branch: the owner's to merge");
+  assert.deepEqual([by[23].draft, by[23].checks, by[23].mergeable], [true, "running", false]);
+
+  assert.equal((await runner.writeDailyReports({ ...opts, now: at(day, 20) })).length, 0, "already written");
+  assert.equal((await reports()).length, 1);
+});
+
+test("a review that runs late doesn't hold the report up all night, and a quiet evening writes none", async () => {
+  await dailyProject();
+  const day = nextThursday();
+  await db("tasks", {
+    method: "POST",
+    body: { title: "Review", kind: "agent", status: "in_progress", team_id: team.id, labels: ["pr-review-batch"], scheduled_on: new Date(2030, 0, day).toLocaleDateString("en-CA"), source: "test" },
+  });
+  const before = (await reports()).length;
+  const [late] = await runner.writeDailyReports({ repoPrs: fakeRepoPrs(), config: { ...config, reportWaitHours: 3 }, now: at(day, 21) });
+  assert.match(late.notes, /still running/);
+  assert.equal((await reports()).length, before + 1);
+
+  const quiet = async () => ({ defaultBranch: "main", merged: [], open: [] });
+  assert.equal((await runner.writeDailyReports({ repoPrs: quiet, config: { ...config, reportWaitHours: 3 }, now: at(nextThursday(), 18) })).length, 0);
+  assert.equal((await reports()).length, before + 1);
+});
+
 test("daily projects' sessions open the PR and leave the merging to the evening", () => {
   const text = runner.codeChanges({ id: 7, labels: [] }, { base: "staging" }, { name: "Eng", pr_review: "daily" });
   assert.match(text, /--base staging/);
