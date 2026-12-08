@@ -331,6 +331,132 @@ export async function openIssues(db, log = () => {}, retry = false) {
   return opened;
 }
 
+// ---------- Support tickets ----------
+//
+// A support inbox with a Linear team (support_inboxes.linear_team) keeps one issue there per thread:
+// the record of the request, which nobody has to keep up by hand. The database says what each ticket
+// should be (support_ticket_work); this opens it, moves it and links it to the engineering issues
+// its thread led to. A status the team doesn't have is an error on that ticket, said in the log.
+
+export const SUPPORT_TEAM = `query SupportTeam($key: String!) {
+  teams(filter: { key: { eq: $key } }) { nodes { id states { nodes { id name } } } }
+}`;
+
+// The category labels, whether they are the team's own or the workspace's.
+export const SUPPORT_LABELS = `query SupportLabels($names: [String!]) {
+  issueLabels(filter: { name: { in: $names } }, first: 50) { nodes { id name team { id } } }
+}`;
+
+export const USER_BY_EMAIL = `query UserByEmail($email: String!) {
+  users(filter: { email: { eq: $email } }) { nodes { id } }
+}`;
+
+export const RELATION_CREATE = `mutation IssueRelationCreate($input: IssueRelationCreateInput!) {
+  issueRelationCreate(input: $input) { success }
+}`;
+
+const AGENTMAIL_CONSOLE = process.env.CC_AGENTMAIL_CONSOLE_URL ?? "https://console.agentmail.to";
+const CATEGORY = { bug: "Bug", question: "Question", other: "Request" };
+const sameName = (a, b) => a.trim().toLowerCase() === b.trim().toLowerCase();
+
+// The requester's words, as the task keeps them: the quoted block under "Subject:".
+const emailText = (description) =>
+  /\nSubject: [^\n]*\n\n([\s\S]*?)\n\n---\n/.exec(description ?? "")?.[1]?.replace(/^> ?/gm, "").trim() ?? "";
+
+export function ticketDescription(row) {
+  const who = row.requested_by;
+  const category = Object.keys(CATEGORY).find((c) => row.labels?.includes(c));
+  const text = emailText(row.description);
+  return [
+    who?.email && `**From:** ${who.name ? `${who.name} <${who.email}>` : who.email}`,
+    `**Received:** ${String(row.received).slice(0, 10)}`,
+    category && `**Category:** ${CATEGORY[category]}`,
+    `**Control Center:** CC-${row.task_id}`,
+    row.thread_id && `[Open the thread in AgentMail](${AGENTMAIL_CONSOLE}/dashboard/inboxes/${encodeURIComponent(row.inbox_id)}?view=inbox&thread=${encodeURIComponent(row.thread_id)})`,
+    text && `\n${(text.length > 3000 ? `${text.slice(0, 3000)}…` : text).replace(/^/gm, "> ")}`,
+  ].filter(Boolean).join("\n");
+}
+
+const ticketFailed = new Set();
+
+export async function syncSupportTickets(db, log = () => {}, retry = false) {
+  const rows = await db("rpc/support_ticket_work", { method: "POST", body: {} });
+  const todo = rows.filter((r) => retry || !ticketFailed.has(r.task_id));
+  if (!todo.length || !(await hasCredentials())) return 0;
+
+  const teams = new Map();
+  const teamOf = async (key) => {
+    if (!teams.has(key)) {
+      const team = (await linear(SUPPORT_TEAM, { key })).teams.nodes[0] ?? null;
+      if (team) {
+        // A ticket without its label is still a ticket.
+        const found = await linear(SUPPORT_LABELS, { names: Object.values(CATEGORY) }).catch((err) => (log(`linear: support labels not read: ${err.message}`), null));
+        // The team's own label wins over the workspace's of the same name.
+        team.labels = (found?.issueLabels.nodes ?? []).filter((l) => !l.team || l.team.id === team.id).sort((a, b) => Boolean(b.team) - Boolean(a.team));
+      }
+      teams.set(key, team);
+    }
+    const team = teams.get(key);
+    if (!team) throw new Error(`there is no Linear team ${key}`);
+    return team;
+  };
+  const users = new Map();
+  const userOf = async (email) => {
+    if (!users.has(email)) users.set(email, (await linear(USER_BY_EMAIL, { email })).users.nodes[0]?.id ?? null);
+    return users.get(email);
+  };
+  const save = (row, fields) => db(`support_tickets?task_id=eq.${row.task_id}`, { method: "PATCH", body: { ...fields, synced_at: new Date().toISOString() }, prefer: "return=minimal" });
+
+  let done = 0;
+  for (const row of todo) {
+    try {
+      const team = await teamOf(row.team);
+      const stateId = team.states.nodes.find((s) => sameName(s.name, row.desired))?.id;
+      if (!stateId) throw new Error(`Linear team ${row.team} has no status "${row.desired}"`);
+
+      if (!row.identifier) {
+        const category = Object.keys(CATEGORY).find((c) => row.labels?.includes(c));
+        const labelId = category && team.labels.find((l) => sameName(l.name, CATEGORY[category]))?.id;
+        const assigneeId = row.assignee ? await userOf(row.assignee) : null;
+        const input = {
+          id: row.linear_id, teamId: team.id, title: row.title, description: ticketDescription(row), stateId,
+          ...(assigneeId ? { assigneeId } : {}), ...(labelId ? { labelIds: [labelId] } : {}),
+        };
+        let issue;
+        try {
+          issue = (await linear(ISSUE_CREATE, { input })).issueCreate.issue;
+        } catch (err) {
+          // Made on an earlier try that didn't get as far as writing it down.
+          issue = (await linear(ISSUE_REF, { id: row.linear_id }).catch(() => null))?.issue;
+          if (!issue) throw err;
+          await linear(ISSUE_UPDATE, { id: row.linear_id, input: { stateId } });
+        }
+        await save(row, { identifier: issue.identifier, url: issue.url, state: row.desired });
+        await taskNote(db, row.task_id, "note", `support ticket ${issue.identifier} opened in Linear (${row.desired})`);
+        log(`linear: opened support ticket ${issue.identifier} for CC-${row.task_id}`);
+      } else if (row.state !== row.desired) {
+        await linear(ISSUE_UPDATE, { id: row.linear_id, input: { stateId } });
+        await save(row, { state: row.desired });
+        log(`linear: support ticket ${row.identifier} is ${row.desired}`);
+      }
+
+      const linked = [...row.linked];
+      for (const id of row.engineering.filter((e) => !row.linked.includes(e))) {
+        await linear(RELATION_CREATE, { input: { issueId: row.linear_id, relatedIssueId: id, type: "related" } });
+        linked.push(id);
+        await save(row, { linked });
+      }
+      ticketFailed.delete(row.task_id);
+      done++;
+    } catch (err) {
+      // Said once; tried again on the next poll.
+      if (!ticketFailed.has(row.task_id)) log(`linear: support ticket for CC-${row.task_id} not synced: ${err.message}`);
+      ticketFailed.add(row.task_id);
+    }
+  }
+  return done;
+}
+
 // ---------- Out: tasks to issues ----------
 
 const STARTED = "started";
@@ -476,6 +602,7 @@ let toldOff = false;
 export async function syncLinear(db, { owner, log }) {
   const poll = Date.now() - lastPoll >= POLL_MINUTES * 60000;
   await openIssues(db, log, poll);
+  await syncSupportTickets(db, log, poll).catch((err) => log("linear: support tickets:", err.message));
   await drainOutbox(db, owner, log);
   if (!poll) return;
   lastPoll = Date.now();
