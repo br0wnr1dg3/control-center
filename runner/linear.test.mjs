@@ -327,6 +327,13 @@ test("a reply that asks for something leaves the ticket waiting on the client; a
   await sync();
   assert.equal(i.state, "Waiting on client");
 
+  // Closed by a person with its draft never sent: resolved, not waiting on a review.
+  const closed = await thread();
+  await draft(closed);
+  await patch(closed.id, { status: "done", kind: "human" });
+  await sync();
+  assert.equal((await ticketIssue(closed)).state, "Resolved");
+
   const dropped = await thread();
   await sync();
   await patch(dropped.id, { status: "cancelled" });
