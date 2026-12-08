@@ -339,7 +339,12 @@ export async function openIssues(db, log = () => {}, retry = false) {
 // its thread led to. A status the team doesn't have is an error on that ticket, said in the log.
 
 export const SUPPORT_TEAM = `query SupportTeam($key: String!) {
-  teams(filter: { key: { eq: $key } }) { nodes { id states { nodes { id name } } labels { nodes { id name } } } }
+  teams(filter: { key: { eq: $key } }) { nodes { id states { nodes { id name } } } }
+}`;
+
+// The category labels, whether they are the team's own or the workspace's.
+export const SUPPORT_LABELS = `query SupportLabels($names: [String!]) {
+  issueLabels(filter: { name: { in: $names } }, first: 50) { nodes { id name team { id } } }
 }`;
 
 export const USER_BY_EMAIL = `query UserByEmail($email: String!) {
@@ -381,7 +386,16 @@ export async function syncSupportTickets(db, log = () => {}, retry = false) {
 
   const teams = new Map();
   const teamOf = async (key) => {
-    if (!teams.has(key)) teams.set(key, (await linear(SUPPORT_TEAM, { key })).teams.nodes[0] ?? null);
+    if (!teams.has(key)) {
+      const team = (await linear(SUPPORT_TEAM, { key })).teams.nodes[0] ?? null;
+      if (team) {
+        // A ticket without its label is still a ticket.
+        const found = await linear(SUPPORT_LABELS, { names: Object.values(CATEGORY) }).catch((err) => (log(`linear: support labels not read: ${err.message}`), null));
+        // The team's own label wins over the workspace's of the same name.
+        team.labels = (found?.issueLabels.nodes ?? []).filter((l) => !l.team || l.team.id === team.id).sort((a, b) => Boolean(b.team) - Boolean(a.team));
+      }
+      teams.set(key, team);
+    }
     const team = teams.get(key);
     if (!team) throw new Error(`there is no Linear team ${key}`);
     return team;
@@ -402,7 +416,7 @@ export async function syncSupportTickets(db, log = () => {}, retry = false) {
 
       if (!row.identifier) {
         const category = Object.keys(CATEGORY).find((c) => row.labels?.includes(c));
-        const labelId = category && team.labels.nodes.find((l) => sameName(l.name, CATEGORY[category]))?.id;
+        const labelId = category && team.labels.find((l) => sameName(l.name, CATEGORY[category]))?.id;
         const assigneeId = row.assignee ? await userOf(row.assignee) : null;
         const input = {
           id: row.linear_id, teamId: team.id, title: row.title, description: ticketDescription(row), stateId,

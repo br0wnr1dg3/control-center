@@ -112,8 +112,13 @@ const server = createServer((req, res) => {
       return send({ data: { issueUpdate: { success: true } } });
     }
     if (name === "SupportTeam") {
-      const nodes = variables.key === "SUP" ? [{ id: "team-sup", states: { nodes: SUPPORT_STATES.map((n) => ({ id: n, name: n })) }, labels: { nodes: [{ id: "label-bug", name: "Bug" }, { id: "label-question", name: "Question" }] } }] : [];
+      const nodes = variables.key === "SUP" ? [{ id: "team-sup", states: { nodes: SUPPORT_STATES.map((n) => ({ id: n, name: n })) } }] : [];
       return send({ data: { teams: { nodes } } });
+    }
+    if (name === "SupportLabels") {
+      // Bug belongs to the workspace and, under the same name, to another team; Question is the support team's.
+      const all = [{ id: "label-bug-other", name: "Bug", team: { id: "team-tst" } }, { id: "label-bug", name: "Bug", team: null }, { id: "label-question", name: "Question", team: { id: "team-sup" } }];
+      return send({ data: { issueLabels: { nodes: all.filter((l) => variables.names.includes(l.name)) } } });
     }
     if (name === "UserByEmail") {
       return send({ data: { users: { nodes: variables.email === COLLEAGUE.email ? [{ id: "user-riley" }] : [] } } });
