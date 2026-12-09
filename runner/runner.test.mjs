@@ -537,6 +537,7 @@ const batches = () => db(`tasks?team_id=eq.${team.id}&labels=cs.{pr-review-batch
 // What gh would say, without asking it.
 const fakeGh = (states = {}, more = {}) => async (p) => ({ state: states[p.number] ?? "OPEN", isDraft: p.number === 99, title: `Change ${p.number}`, baseRefName: "staging", author: { login: "Owner" }, createdAt: "2030-01-01T00:00:00Z", ...more[p.number] });
 const me = async () => "owner";
+const noPrs = async () => ({ defaultBranch: "main", merged: [], open: [] });
 const fakeBase = async () => "staging";
 // The test evenings are years ahead, so look back far enough to see the tasks made today.
 // Most tests aren't about how new a PR is, so their window is wide open.
@@ -559,7 +560,7 @@ test("the evening review is queued once, on weekday evenings, with the open PRs 
   await task({ project, status: "done", links: [pr(2), pr(99)] });
   await task({ project, status: "in_progress", links: [pr(3)] });
   await task({ status: "done", links: [pr(4)] }); // not in a daily project
-  const opts = { me, prInfo: fakeGh({ 2: "MERGED" }), repoBase: fakeBase, config };
+  const opts = { me, repoPrs: noPrs, prInfo: fakeGh({ 2: "MERGED" }), repoBase: fakeBase, config };
   const day = nextThursday();
 
   assert.equal((await runner.queueDailyReviews({ ...opts, now: at(day, 17) })).length, 0, "before 6pm");
@@ -586,7 +587,7 @@ test("a second runner can't queue the same evening's review", async () => {
 test("an evening with no open PRs queues nothing", async () => {
   const project = await dailyProject();
   await task({ project, status: "done", links: [pr(5)] });
-  const queued = await runner.queueDailyReviews({ me, prInfo: fakeGh({ 5: "CLOSED" }), repoBase: fakeBase, config, now: at(nextThursday(), 18) });
+  const queued = await runner.queueDailyReviews({ me, repoPrs: noPrs, prInfo: fakeGh({ 5: "CLOSED" }), repoBase: fakeBase, config, now: at(nextThursday(), 18) });
   assert.equal(queued.length, 0);
   assert.equal((await batches()).length, 0);
 });
@@ -679,7 +680,7 @@ test("a team can name the repos its evenings cover", async () => {
   await db(`teams?id=eq.${team.id}`, { method: "PATCH", body: { pr_repos: [`kept-${stamp}`] } });
   try {
     const day = nextThursday();
-    const [queued] = await runner.queueDailyReviews({ me, prInfo: fakeGh(), repoBase: fakeBase, config, now: at(day, 18) });
+    const [queued] = await runner.queueDailyReviews({ me, repoPrs: noPrs, prInfo: fakeGh(), repoBase: fakeBase, config, now: at(day, 18) });
     assert.match(queued.description, /pull\/31:/);
     assert.doesNotMatch(queued.description, /pull\/32:/);
     await db(`tasks?id=eq.${queued.id}`, { method: "PATCH", body: { status: "done" } });
@@ -726,6 +727,18 @@ test("the evenings are about the owner's own PRs, and only the new ones", async 
           open: [one(53, "Owner", { createdAt: ago(3), statusCheckRollup: [] }), one(54, "owner", { createdAt: ago(200), statusCheckRollup: [] }), one(55, "teammate", { createdAt: ago(3), statusCheckRollup: [] })],
         }
       : { defaultBranch: "main", merged: [], open: [] };
+  // The review also takes the owner's new PRs that no daily-project task links, unless a session is still on one.
+  await task({ status: "in_progress", links: [pr(56, slug)] });
+  const listing = async (s) => {
+    const r = await repoPrs(s);
+    return s === slug ? { ...r, open: [...r.open, one(56, "owner", { createdAt: ago(1), statusCheckRollup: [] }), one(57, "owner", { createdAt: ago(1), isDraft: true })] } : r;
+  };
+  const fri = new Date(thu.getTime() + 86400000);
+  const [second] = await runner.queueDailyReviews({ me, prInfo: gh, repoPrs: listing, repoBase: fakeBase, config: { ...narrow, prWindowHours: 48 }, now: fri });
+  assert.match(second.description, new RegExp(`${slug}/pull/53: PR 53 · local repo /tmp/mine-${stamp}`));
+  assert.doesNotMatch(second.description, /pull\/(54|55|56|57):/);
+  await db(`tasks?id=eq.${second.id}`, { method: "PATCH", body: { status: "done" } });
+
   const [report] = await runner.writeDailyReports({ me, repoPrs, config: { ...narrow, reportWaitHours: 3 }, now: thu });
   assert.deepEqual(report.items.map((i) => i.number).sort(), [51, 53]);
 });

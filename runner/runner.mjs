@@ -436,7 +436,7 @@ export const isBatchReview = (task) => Boolean(task.labels?.includes("pr-review-
 export function batchReview(task) {
   const id = task.id;
   const scratch = (n) => `<local repo>/.claude/worktrees/review-${id}-${n}`;
-  return `- This task reviews the open pull requests listed in the description, which ${OWNER}'s agents opened, and merges each one that passes into its base branch. You didn't write them; judge each on its merits. Work through them one at a time, in the order the list gives, except that a PR whose description says it depends on another goes after it.
+  return `- This task reviews the open pull requests listed in the description, which ${OWNER} or ${OWNER}'s agents opened, and merges each one that passes into its base branch. You didn't write them; judge each on its merits. Work through them one at a time, in the order the list gives, except that a PR whose description says it depends on another goes after it.
 - For each PR:
   0. Make a scratch worktree in its local repo: \`git -C <local repo> fetch origin && git -C <local repo> worktree add --detach ${scratch("<n>")} origin/<base>\`, and work in it (cd there). If the repo isn't checked out here, hold the PR.
 ${reviewSteps(id)}
@@ -1197,7 +1197,7 @@ const dailyQueued = new Map(); // team id -> the day its evening review was look
 
 // From dailyReviewHour on weekdays, queue each daily team's review of its open PRs, if it has any. The
 // unique index on (team, day) for pr-review-batch tasks keeps two runners from both queueing one.
-export async function queueDailyReviews({ now = new Date(), prInfo = ghPr, repoBase = baseBranch, me = ghLogin, config = CONFIG } = {}) {
+export async function queueDailyReviews({ now = new Date(), prInfo = ghPr, repoPrs = ghRepoPrs, repoBase = baseBranch, me = ghLogin, config = CONFIG } = {}) {
   const weekday = now.getDay() >= 1 && now.getDay() <= 5;
   if (!weekday || now.getHours() < config.dailyReviewHour) return [];
   const day = now.toLocaleDateString("en-CA");
@@ -1212,10 +1212,11 @@ export async function queueDailyReviews({ now = new Date(), prInfo = ghPr, repoB
     }
     const names = projects.filter((p) => p.team_id === teamId).map((p) => `"${p.name.replace(/"/g, '\\"')}"`);
     const since = new Date(now.getTime() - config.dailyReviewDays * 86400000).toISOString();
-    const [[team], tasks, repos] = await Promise.all([
+    const [[team], tasks, repos, working] = await Promise.all([
       db(`teams?id=eq.${teamId}&select=id,name,base_branch,pr_repos`),
       db(`tasks?team_id=eq.${teamId}&project=in.(${encodeURIComponent(names.join(","))})&created_at=gte.${since}&select=id,kind,status,links,completed_at`),
       db(`repos?team_id=eq.${teamId}&select=name,path,github_url,base_branch`),
+      db(`tasks?team_id=eq.${teamId}&kind=eq.agent&status=in.(ready,in_progress,needs_you)&created_at=gte.${since}&select=id,links`),
     ]);
     const covered = prRepos(team, repos);
     const found = (pr) => covered.find((r) => r.github_url?.toLowerCase().replace(/\.git$|\/$/g, "").endsWith(`github.com/${pr.repo.toLowerCase()}`));
@@ -1238,17 +1239,39 @@ export async function queueDailyReviews({ now = new Date(), prInfo = ghPr, repoB
         log(`daily review: couldn't read ${pr.url}: ${err.message}`);
       }
     }
+    // And the owner's new PRs in the team's repos that no daily-project task links: one from a task in no
+    // project, or opened outside Control Center. Not one whose session is still at work on it.
+    const busy = new Set(working.flatMap((t) => (t.links ?? []).map((l) => PR_URL.exec(l.url ?? "")?.[0].toLowerCase())));
+    const listed = new Set(open.map((pr) => pr.url.toLowerCase()));
+    const slugs = new Set();
+    for (const repo of covered) {
+      const slug = ghSlug(repo.github_url);
+      if (!slug || !repo.path || slugs.has(slug.toLowerCase())) continue;
+      slugs.add(slug.toLowerCase());
+      try {
+        const login = await me();
+        for (const pr of (await repoPrs(slug, new Date(from).toISOString().replace(/\.\d+Z$/, "Z"))).open) {
+          const url = pr.url.toLowerCase();
+          if (pr.isDraft || !mine(pr, login) || Date.parse(pr.createdAt) < from || busy.has(url) || listed.has(url)) continue;
+          const into = await repoBase(expandHome(repo.path), [repo.base_branch, team.base_branch]).catch(() => null);
+          open.push({ url: pr.url, title: pr.title, baseRefName: pr.baseRefName, createdAt: pr.createdAt, local: repo.path, into });
+        }
+      } catch (err) {
+        log(`daily review: couldn't list ${slug}: ${err.message.split("\n")[0]}`);
+      }
+    }
+    open.sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
     dailyQueued.set(teamId, day);
     if (!open.length) continue;
     const lines = open.map(
-      (pr) => `- ${pr.url}: ${pr.title} (from CC-${pr.task}) · ${pr.local ? `local repo ${pr.local}` : "not checked out here"} · base ${pr.baseRefName}${pr.into ? `, merges into ${pr.into}` : ""}`,
+      (pr) => `- ${pr.url}: ${pr.title}${pr.task ? ` (from CC-${pr.task})` : ""} · ${pr.local ? `local repo ${pr.local}` : "not checked out here"} · base ${pr.baseRefName}${pr.into ? `, merges into ${pr.into}` : ""}`,
     );
     try {
       const [task] = await db("tasks", {
         method: "POST",
         body: {
           title: `Review and merge ${team.name}'s open PRs`,
-          description: `The open pull requests ${team.name}'s agents opened, oldest first:\n${lines.join("\n")}\n\nDone when each is merged or held for ${OWNER} with a reason.`,
+          description: `${OWNER}'s new open pull requests in ${team.name}'s repos, oldest first:\n${lines.join("\n")}\n\nDone when each is merged or held for ${OWNER} with a reason.`,
           kind: "agent",
           status: "ready",
           team_id: teamId,
