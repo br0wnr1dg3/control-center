@@ -569,3 +569,40 @@ test("Slack hears once an evening where each open support thread stands", async 
     ok(await db.from("support_inboxes").update({ linear_team: null }).eq("inbox_id", INBOX).select());
   }
 });
+
+test("mail waiting for a go-ahead has a page, linked from Slack, that starts it or drops it", async () => {
+  const cron = () => fetch(`${BASE}/__scheduled`).then((r) => r.text());
+  await cron();
+  slack.length = 0;
+  const held = await send({ subject: "Odd <report>", text: "Maybe something is off with the report, not sure." });
+  const drop = await send({ subject: "Odd list", text: "Maybe something is off with the list, not sure." });
+  assert.equal(held.task.status, "new");
+  const tokens = Object.fromEntries(ok(await db.from("support_decisions").select("task_id,token").in("task_id", [held.task.id, drop.task.id])).map((d) => [d.task_id, d.token]));
+  await cron();
+  const said = slack.find((t) => t.includes(`CC-${held.task.id} `));
+  assert.ok(said.includes(`/support/${tokens[held.task.id]}|Read it and decide`), said);
+
+  const page = (token) => fetch(`${BASE}/support/${token}`);
+  const press = (token, what) => fetch(`${BASE}/support/${token}/${what}`, { method: "POST", redirect: "manual" });
+  const status = async (id) => ok(await db.from("tasks").select("status").eq("id", id).single()).status;
+  const html = await (await page(tokens[held.task.id])).text();
+  assert.match(html, /Odd &#60;report&#62;/);
+  assert.match(html, /Maybe something is off with the report, not sure\./);
+  assert.match(html, /Held because: probably a/);
+  assert.match(html, /<button>Start it<\/button>/);
+  assert.equal((await page("x".repeat(40))).status, 404);
+  assert.equal((await fetch(`${BASE}/support/${tokens[held.task.id]}/start`)).status, 404, "a link alone decides nothing");
+  assert.equal(await status(held.task.id), "new");
+
+  assert.equal((await press(tokens[held.task.id], "start")).status, 303);
+  assert.equal(await status(held.task.id), "ready");
+  assert.equal((await press(tokens[held.task.id], "dismiss")).status, 303);
+  assert.equal(await status(held.task.id), "ready", "already decided");
+  const after = await (await page(tokens[held.task.id])).text();
+  assert.match(after, /Go-ahead given/);
+  assert.doesNotMatch(after, /<button/);
+
+  await press(tokens[drop.task.id], "dismiss");
+  assert.equal(await status(drop.task.id), "cancelled");
+  assert.match(await (await page(tokens[drop.task.id])).text(), /needing no reply/);
+});

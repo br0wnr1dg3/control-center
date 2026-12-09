@@ -23,6 +23,7 @@ type Claimed = {
   team_name: string | null;
   draft_inbox: string | null;
   draft_thread: string | null;
+  decide_token: string | null; // a support email still waiting for a go-ahead: its page takes the decision
 };
 
 const BODY_MAX = 600;
@@ -46,7 +47,7 @@ export function slackWebhooks(env: SlackEnv): Record<string, string> {
 const escape = (text: string) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const mrkdwn = (text: string) => escape(text).replace(/\*\*(.+?)\*\*/g, "*$1*").replace(/^&gt; ?/gm, "> ");
 
-export function slackMessage(n: Claimed, env: Pick<SlackEnv, "AGENTMAIL_CONSOLE_URL"> = {}) {
+export function slackMessage(n: Claimed, env: Partial<Pick<SlackEnv, "AGENTMAIL_CONSOLE_URL" | "PUBLIC_URL">> = {}) {
   const draft = n.kind === "handoff" && n.draft_inbox && n.draft_thread;
   const what =
     n.kind === "question" ? "An agent needs your answer"
@@ -62,6 +63,7 @@ export function slackMessage(n: Claimed, env: Pick<SlackEnv, "AGENTMAIL_CONSOLE_
     ...(draft
       ? [`<${env.AGENTMAIL_CONSOLE_URL || AGENTMAIL_CONSOLE}/dashboard/inboxes/${encodeURIComponent(n.draft_inbox!)}?view=inbox&thread=${encodeURIComponent(n.draft_thread!)}|Open the thread in AgentMail>`]
       : []),
+    ...(n.decide_token && env.PUBLIC_URL ? [`<${env.PUBLIC_URL}/support/${n.decide_token}|Read it and decide: start it, or no reply needed>`] : []),
   ];
   return { text: lines.join("\n"), unfurl_links: false };
 }

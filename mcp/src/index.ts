@@ -9,6 +9,7 @@ import { handleReviewList } from "./review-list";
 import { announceReports, handlePrReport } from "./pr-report";
 import { guarded, logThrown } from "./review-shared";
 import { announce } from "./slack";
+import { handleSupportDecide } from "./support-decide";
 import { announceSupportUpdates } from "./support-update";
 import { buildServer } from "./tools";
 import { runWebhookCron } from "./webhooks";
@@ -70,7 +71,8 @@ const authHandler = {
       (await handleReview(request, env as unknown as ReviewEnv)) ??
       (await handleBatch(request, env as unknown as ReviewEnv)) ??
       (await handleReviewList(request, env as unknown as ReviewEnv)) ??
-      (await handlePrReport(request, env as unknown as ReviewEnv)));
+      (await handlePrReport(request, env as unknown as ReviewEnv)) ??
+      (await handleSupportDecide(request, env as unknown as ReviewEnv)));
     if (review) return review;
     if (url.pathname !== "/authorize") return new Response("Not found", { status: 404 });
 
