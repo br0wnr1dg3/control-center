@@ -1,0 +1,106 @@
+// The end-of-day support update: on weekday evenings, one Slack post per team listing every support
+// thread still open and where it stands, and what was resolved since the last one. A reply drafted and
+// not sent is the step that waits on a person, so those come first, and one left more than a working
+// day is marked overdue. It only reads: sending stays a person's action in AgentMail.
+//
+// The cron runs every minute; claim_support_updates lets one run a day per team through. An evening
+// with nothing open and nothing resolved posts nothing.
+
+import { postToSlack, slackWebhooks, type SlackEnv } from "./slack";
+import { serviceClient } from "./webhooks";
+
+export type UpdateEnv = SlackEnv & { SUPPORT_UPDATE_HOUR?: string; SUPPORT_UPDATE_DAYS?: string };
+
+type Item = {
+  task: number;
+  identifier: string | null;
+  url: string | null;
+  title: string;
+  status: "New" | "Investigating" | "Reply ready" | "Waiting on client" | "With engineering" | "Resolved";
+  from: string | null;
+  unverified: boolean;
+  held: boolean; // waiting for a person's go-ahead before anything starts
+  drafted_at: string | null;
+  resolved_at: string | null;
+  inbox: string;
+  thread: string;
+};
+type Claimed = { team_key: string; team_name: string; items: Item[] };
+
+const AGENTMAIL_CONSOLE = "https://console.agentmail.to";
+const LISTED = 15;
+const HOUR = 3600000;
+const escape = (text: string) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+/** The owner's day and whether the evening has come: weekdays (SUPPORT_UPDATE_DAYS, 1 = Monday) from SUPPORT_UPDATE_HOUR (18). */
+export function updateDue(now: Date, env: Pick<UpdateEnv, "TIMEZONE" | "SUPPORT_UPDATE_HOUR" | "SUPPORT_UPDATE_DAYS">) {
+  const parts = Object.fromEntries(
+    new Intl.DateTimeFormat("en-US", { timeZone: env.TIMEZONE, weekday: "short", hour: "numeric", hourCycle: "h23" }).formatToParts(now).map((p) => [p.type, p.value]),
+  );
+  const weekday = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].indexOf(parts.weekday);
+  const days = env.SUPPORT_UPDATE_DAYS || "12345";
+  const hour = Number(env.SUPPORT_UPDATE_HOUR || 18);
+  return {
+    due: days.includes(String(weekday)) && Number(parts.hour) >= hour,
+    day: now.toLocaleDateString("en-CA", { timeZone: env.TIMEZONE }),
+    // Since the last update: a day back, and on a Monday over the weekend too.
+    since: new Date(now.getTime() - (weekday === 1 ? 72 : 24) * HOUR),
+  };
+}
+
+const ago = (iso: string, now: Date) => {
+  const hours = (now.getTime() - Date.parse(iso)) / HOUR;
+  if (hours < 1) return "just now";
+  if (hours < 24) return `${Math.floor(hours)}h ago`;
+  const days = Math.floor(hours / 24);
+  return days === 1 ? "yesterday" : `${days} days ago`;
+};
+
+export function updateMessage(u: Claimed, now: Date, since: Date, env: Pick<UpdateEnv, "AGENTMAIL_CONSOLE_URL"> = {}) {
+  const name = (i: Item) => (i.url ? `<${i.url}|${escape(i.identifier ?? `CC-${i.task}`)}>` : `CC-${i.task}`);
+  const base = (i: Item) => `• ${name(i)} ${escape(i.title)}${i.from ? ` · from ${escape(i.from)}` : ""}`;
+  const thread = (i: Item) => `<${env.AGENTMAIL_CONSOLE_URL || AGENTMAIL_CONSOLE}/dashboard/inboxes/${encodeURIComponent(i.inbox)}?view=inbox&thread=${encodeURIComponent(i.thread)}|Open in AgentMail>`;
+  // A thread nobody has started is either waiting for a go-ahead or queued for an agent, which isn't a decision.
+  const group = (i: Item) => (i.status === "New" ? (i.held ? "New" : "Investigating") : i.status);
+  const oldestDraft = (a: Item, b: Item) => Date.parse(a.drafted_at ?? "") - Date.parse(b.drafted_at ?? "");
+  const sections: [Item["status"], string, (i: Item) => string][] = [
+    [
+      "Reply ready",
+      "Reply drafted, waiting to be sent",
+      (i) => `${base(i)}${i.drafted_at ? ` · drafted ${ago(i.drafted_at, now)}${Date.parse(i.drafted_at) < since.getTime() ? " · *overdue*" : ""}` : ""} · ${thread(i)}`,
+    ],
+    ["New", "Needs a decision", (i) => `${base(i)}${i.unverified ? " · sender not verified" : ""}`],
+    ["Investigating", "Being worked on", base],
+    ["Waiting on client", "Waiting on client", base],
+    ["With engineering", "With engineering", base],
+    ["Resolved", "Resolved since the last update", base],
+  ];
+  const lines = [`*Support update* · ${escape(u.team_name)}`];
+  for (const [status, heading, line] of sections) {
+    const items = u.items.filter((i) => group(i) === status);
+    if (!items.length) continue;
+    if (status === "Reply ready") items.sort(oldestDraft); // the longest wait first
+    lines.push(`*${heading} (${items.length})*`, ...items.slice(0, LISTED).map(line));
+    if (items.length > LISTED) lines.push(`…and ${items.length - LISTED} more`);
+  }
+  return { text: lines.join("\n"), unfurl_links: false };
+}
+
+export async function announceSupportUpdates(env: UpdateEnv, now = new Date()) {
+  const urls = slackWebhooks(env);
+  if (!Object.keys(urls).length) return 0;
+  const { due, day, since } = updateDue(now, env);
+  if (!due) return 0;
+  const { data, error } = await serviceClient(env).rpc("claim_support_updates", { p_day: day, p_since: since.toISOString() });
+  if (error) {
+    console.error("slack: claiming support updates failed:", error.message);
+    return 0;
+  }
+  let sent = 0;
+  for (const u of (data ?? []) as Claimed[]) {
+    const url = urls[u.team_key.toLowerCase()] ?? urls["*"];
+    if (!url || !u.items.length) continue;
+    if (await postToSlack(url, updateMessage(u, now, since, env), `support update for ${u.team_key}`)) sent++;
+  }
+  return sent;
+}
