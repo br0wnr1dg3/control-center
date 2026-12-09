@@ -270,10 +270,11 @@ export async function classify(
 const REPLY_RULES = `Reply only with \`draft_reply\` on this task. It saves a draft in the support inbox that a person reads, edits and sends from there; you never send email and never contact the requester any other way. Write the draft as a plain-text email from the team, in their terms, with no internal detail (file paths, branch names, secrets, other clients' data) and no promise of a date. Where you aren't sure of something, leave it out of the draft and tell the reviewer in a comment instead. If the reply asks the requester for something you need before the request can be finished, pass \`awaits_reply=true\`.
 
 Keep it brief: these are busy people reading between other things, and the full findings are in your comment, not the email.
+- The greeting is always just "Hi," on its own line: no name, even when you know it.
 - Open with the answer or the outcome in one or two sentences. No thanks for writing in, no restating their question, no account of how you looked into it.
 - Two or more findings, steps or questions go in a list, one short line each, each line starting with "- " (numbered if order matters). A single point stays a sentence.
 - Say only what changes what the reader knows or does. Leave out evidence they didn't ask for and anything that's merely reassuring.
-- If you need something from someone, put it last, addressed to that person by name, as one specific ask.
+- If you need something from someone, put it last, as one specific ask; name the person only if the thread has several people and it would be unclear who it is for.
 - Aim for under 120 words. Go longer only when leaving something out would mislead them.
 - The draft goes to everyone on the thread, so write it for all of them.`;
 
@@ -354,6 +355,7 @@ async function createTask(
   await db.from("task_events").insert({ task_id: data.id, kind: "note", body: `support email from ${o.address}: ${o.plan.why}`, actor: "email" });
   // Nothing happens to it until a person approves it, so the inbox (and Slack, from there) says so.
   if (o.plan.status === "new") {
+    await db.from("support_decisions").insert({ task_id: data.id }); // its page, which the announcement links
     await db.from("notifications").insert({ task_id: data.id, kind: "handoff", body: `Support email from ${o.name ?? o.address} is waiting for your go-ahead: ${o.plan.why}.` });
   }
   return data.id;

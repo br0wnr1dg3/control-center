@@ -411,7 +411,7 @@ export function buildServer(env: Env) {
         `it is saved in that inbox's drafts, where ${o} or the team read it, edit it and send it; nothing is sent by this tool. A new draft replaces the task's earlier one.`,
       inputSchema: z.object({
         id: taskId,
-        body: z.string().min(1).max(50000).describe("The whole reply as a plain-text email, greeting to sign-off. Brief: the answer first, then short \"- \" lines when there are several points, usually under 120 words. No Markdown beyond those list lines."),
+        body: z.string().min(1).max(50000).describe("The whole reply as a plain-text email, from the greeting (always just \"Hi,\", no name) to the sign-off. Brief: the answer first, then short \"- \" lines when there are several points, usually under 120 words. No Markdown beyond those list lines."),
         awaits_reply: z.boolean().optional().describe("true when the reply asks the requester for something you need before their request can be finished (a screenshot, which client, a choice). Their support ticket then waits on them once the reply is sent, instead of being resolved."),
       }),
     },
