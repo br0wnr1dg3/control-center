@@ -33,3 +33,8 @@ TYPESAFE_API_KEY=
 # SLACK_WEBHOOKS={"*":"https://hooks.slack.com/services/..."}
 # For mcp/test/support.test.mjs, whose fake also stands in for Slack:
 # SLACK_WEBHOOKS={"*":"http://localhost:8799/slack"}
+
+# The end-of-day support update (src/support-update.ts) posts from 18:00 on weekdays. For the tests,
+# let it post at any hour on any day:
+# SUPPORT_UPDATE_HOUR=0
+# SUPPORT_UPDATE_DAYS=0123456

@@ -531,3 +531,41 @@ test("Slack hears of the evening PR report once, with its link", async () => {
   await cron();
   assert.equal(slack.filter((t) => t.includes(report.token)).length, 1, "claimed, so not posted again");
 });
+
+test("Slack hears once an evening where each open support thread stands", async () => {
+  const cron = () => fetch(`${BASE}/__scheduled`).then((r) => r.text());
+  ok(await db.from("support_inboxes").update({ linear_team: "SUP" }).eq("inbox_id", INBOX).select());
+  try {
+    ok(await db.from("tasks").update({ status: "cancelled" }).eq("team_id", team.id).select("id")); // earlier tests' threads
+    const drafted = await send({ subject: "Export <coaches>", text: "How do I export the list of coaches?" });
+    await tool("draft_reply", { id: drafted.task.id, body: "Hi Dana,\n\nUse Export.\n\nThanks" });
+    ok(await db.from("email_drafts").update({ created_at: new Date(Date.now() - 5 * 86400000).toISOString() }).eq("task_id", drafted.task.id).eq("status", "draft").select());
+    const held = await send({ from: "Sam Stranger <sam@elsewhere.example>", subject: "Broken page", text: "The page is broken and shows an error." });
+    const queued = await send({ subject: "Login fails", text: "Login is broken and shows an error for every coach." });
+    const closed = await send({ subject: "Old question", text: "How do I reset a password?" });
+    ok(await db.from("tasks").update({ status: "done" }).eq("id", closed.task.id).select());
+    ok(await db.rpc("ensure_support_tickets"));
+    ok(await db.from("support_tickets").update({ identifier: "SUP-7", url: "https://linear.app/x/issue/SUP-7" }).eq("task_id", drafted.task.id).select());
+    ok(await db.from("support_updates").delete().eq("team_id", team.id).select());
+    slack.length = 0;
+    await cron();
+
+    const mine = slack.filter((t) => t.startsWith("*Support update* · Support Test"));
+    assert.equal(mine.length, 1, slack.join("\n---\n"));
+    const text = mine[0];
+    assert.match(text, /\*Reply drafted, waiting to be sent \(\d+\)\*/);
+    assert.match(text, /• <https:\/\/linear\.app\/x\/issue\/SUP-7\|SUP-7> Question: Export &lt;coaches&gt; · from Dana Client · drafted 5 days ago · \*overdue\* · <[^|]+\|Open in AgentMail>/);
+    assert.match(text, /\*Needs a decision \(\d+\)\*/);
+    assert.match(text, new RegExp(`• CC-${held.task.id} [^\\n]*Broken page · from Sam Stranger · sender not verified`));
+    assert.match(text, /\*Being worked on \(1\)\*/);
+    assert.match(text, new RegExp(`• CC-${queued.task.id} [^\\n]*Login fails`));
+    assert.match(text, /\*Resolved since the last update \(\d+\)\*/);
+    assert.match(text, new RegExp(`• CC-${closed.task.id} [^\\n]*Old question`));
+    assert.ok(text.indexOf("Reply drafted") < text.indexOf("Needs a decision") && text.indexOf("Needs a decision") < text.indexOf("Resolved since"), text);
+
+    await cron();
+    assert.equal(slack.filter((t) => t.startsWith("*Support update*")).length, 1, "claimed, so not posted again that day");
+  } finally {
+    ok(await db.from("support_inboxes").update({ linear_team: null }).eq("inbox_id", INBOX).select());
+  }
+});
