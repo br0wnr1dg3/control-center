@@ -61,6 +61,8 @@ const CONFIG = {
   // from this hour (local time) on weekdays. PRs linked from tasks older than this many days are left out.
   dailyReviewHour: Number(process.env.CC_PR_REVIEW_HOUR ?? 18),
   dailyReviewDays: Number(process.env.CC_PR_REVIEW_DAYS ?? 60),
+  // The evening review and report cover the owner's PRs from this many hours back (see prWindowStart).
+  prWindowHours: Number(process.env.CC_PR_WINDOW_HOURS ?? 24),
   // The evening's report of merged and open PRs waits this many hours for the review session to finish.
   reportWaitHours: Number(process.env.CC_PR_REPORT_WAIT_HOURS ?? 3),
 };
@@ -1172,9 +1174,18 @@ export function linkedPrs(tasks) {
 }
 
 async function ghPr(pr) {
-  const { stdout } = await run("gh", ["pr", "view", pr.url, "--json", "state,isDraft,title,baseRefName"]);
+  const { stdout } = await run("gh", ["pr", "view", pr.url, "--json", "state,isDraft,title,baseRefName,author,createdAt"]);
   return JSON.parse(stdout);
 }
+
+// Whose PRs the evenings are about: the GitHub account this machine's gh is signed in as, which is the
+// one the owner's agents open PRs with. A teammate's PR is theirs to merge and isn't reported either.
+let ghMe;
+const ghLogin = () => (ghMe ??= run("gh", ["api", "user", "-q", ".login"]).then((r) => r.stdout.trim().toLowerCase()).catch((err) => ((ghMe = undefined), Promise.reject(err))));
+const mine = (pr, me) => pr.author?.login?.toLowerCase() === me;
+
+// The evenings look at what is new since the last one: prWindowHours back, and on a Monday the weekend too.
+export const prWindowStart = (now, config = CONFIG) => now.getTime() - ((config.prWindowHours ?? 24) + (now.getDay() === 1 ? 48 : 0)) * 3600000;
 
 // A team's repos the evening review and report cover: the ones teams.pr_repos names, or all of them.
 export const prRepos = (team, repos) => {
@@ -1186,7 +1197,7 @@ const dailyQueued = new Map(); // team id -> the day its evening review was look
 
 // From dailyReviewHour on weekdays, queue each daily team's review of its open PRs, if it has any. The
 // unique index on (team, day) for pr-review-batch tasks keeps two runners from both queueing one.
-export async function queueDailyReviews({ now = new Date(), prInfo = ghPr, repoBase = baseBranch, config = CONFIG } = {}) {
+export async function queueDailyReviews({ now = new Date(), prInfo = ghPr, repoBase = baseBranch, me = ghLogin, config = CONFIG } = {}) {
   const weekday = now.getDay() >= 1 && now.getDay() <= 5;
   if (!weekday || now.getHours() < config.dailyReviewHour) return [];
   const day = now.toLocaleDateString("en-CA");
@@ -1203,17 +1214,23 @@ export async function queueDailyReviews({ now = new Date(), prInfo = ghPr, repoB
     const since = new Date(now.getTime() - config.dailyReviewDays * 86400000).toISOString();
     const [[team], tasks, repos] = await Promise.all([
       db(`teams?id=eq.${teamId}&select=id,name,base_branch,pr_repos`),
-      db(`tasks?team_id=eq.${teamId}&project=in.(${encodeURIComponent(names.join(","))})&created_at=gte.${since}&select=id,kind,status,links`),
+      db(`tasks?team_id=eq.${teamId}&project=in.(${encodeURIComponent(names.join(","))})&created_at=gte.${since}&select=id,kind,status,links,completed_at`),
       db(`repos?team_id=eq.${teamId}&select=name,path,github_url,base_branch`),
     ]);
     const covered = prRepos(team, repos);
     const found = (pr) => covered.find((r) => r.github_url?.toLowerCase().replace(/\.git$|\/$/g, "").endsWith(`github.com/${pr.repo.toLowerCase()}`));
     const open = [];
+    const from = prWindowStart(now, config);
+    const finished = new Map(tasks.map((t) => [t.id, Date.parse(t.completed_at)]));
     for (const pr of linkedPrs(tasks)) {
       if (team.pr_repos?.length && !found(pr)) continue; // a repo the team's evenings leave alone
       try {
         const info = await prInfo(pr);
         if (info.state !== "OPEN" || info.isDraft) continue;
+        if (!mine(info, await me())) continue; // someone else's PR that a task happens to link
+        // New since the last evening. One opened just before it, by a session that was still at work
+        // then, was skipped that night, so its task finishing in the window counts too.
+        if (Date.parse(info.createdAt) < from && !(finished.get(pr.task) >= from)) continue;
         const local = found(pr);
         const into = local ? await repoBase(expandHome(local.path), [local.base_branch, team.base_branch]).catch(() => null) : null;
         open.push({ ...pr, ...info, local: local?.path, into });
@@ -1251,8 +1268,9 @@ export async function queueDailyReviews({ now = new Date(), prInfo = ghPr, repoB
 
 // ---------- The evening PR report ----------
 //
-// What the owner reads instead of asking: every PR merged in the team's repos since the last report, and
-// every one still open, whoever opened it and whichever project its task is in. The Worker posts it to
+// What the owner reads instead of asking: their own PRs in the team's repos that merged or were opened
+// since the last evening (prWindowStart) and are still open, whichever project their task is in. Other
+// people's PRs and older ones are left out: the report is about what the evening review did and could do. The Worker posts it to
 // Slack and serves the page where "Merge it" queues a pr-review task (mcp/src/pr-report.ts).
 
 const reported = new Map(); // team id -> the day its report was settled on this machine
@@ -1273,8 +1291,8 @@ export function checksOf(rollup) {
 async function ghRepoPrs(slug, since) {
   const json = async (args) => JSON.parse((await run("gh", args)).stdout);
   const [open, merged, repo] = await Promise.all([
-    json(["pr", "list", "-R", slug, "--state", "open", "--limit", "100", "--json", "number,title,url,baseRefName,isDraft,createdAt,statusCheckRollup"]),
-    json(["pr", "list", "-R", slug, "--state", "merged", "--limit", "100", "--search", `merged:>=${since}`, "--json", "number,title,url,baseRefName,mergedAt"]),
+    json(["pr", "list", "-R", slug, "--state", "open", "--limit", "100", "--json", "number,title,url,baseRefName,isDraft,createdAt,author,statusCheckRollup"]),
+    json(["pr", "list", "-R", slug, "--state", "merged", "--limit", "100", "--search", `merged:>=${since}`, "--json", "number,title,url,baseRefName,mergedAt,author"]),
     json(["repo", "view", slug, "--json", "defaultBranchRef"]),
   ]);
   return { open, merged, defaultBranch: repo.defaultBranchRef?.name ?? null };
@@ -1293,7 +1311,7 @@ function prTasks(tasks) {
   return byUrl;
 }
 
-export async function writeDailyReports({ now = new Date(), repoPrs = ghRepoPrs, config = CONFIG } = {}) {
+export async function writeDailyReports({ now = new Date(), repoPrs = ghRepoPrs, me = ghLogin, config = CONFIG } = {}) {
   const weekday = now.getDay() >= 1 && now.getDay() <= 5;
   if (!weekday || now.getHours() < config.dailyReviewHour) return [];
   const day = now.toLocaleDateString("en-CA");
@@ -1311,9 +1329,8 @@ export async function writeDailyReports({ now = new Date(), repoPrs = ghRepoPrs,
     const reviewing = batch && ["ready", "in_progress"].includes(batch.status);
     if (reviewing && now.getHours() < config.dailyReviewHour + config.reportWaitHours) continue;
 
-    const [last] = await db(`pr_reports?team_id=eq.${teamId}&order=day.desc&limit=1&select=created_at`);
-    const week = now.getTime() - 7 * 86400000;
-    const since = new Date(last ? Math.max(Date.parse(last.created_at), week) : now.getTime() - 86400000).toISOString().replace(/\.\d+Z$/, "Z");
+    const start = prWindowStart(now, config);
+    const since = new Date(start).toISOString().replace(/\.\d+Z$/, "Z");
     const linkedSince = new Date(now.getTime() - config.dailyReviewDays * 86400000).toISOString();
     const [[team], tasks, repos] = await Promise.all([
       db(`teams?id=eq.${teamId}&select=pr_repos`),
@@ -1328,7 +1345,11 @@ export async function writeDailyReports({ now = new Date(), repoPrs = ghRepoPrs,
       if (!slug || seen.has(slug.toLowerCase())) continue;
       seen.add(slug.toLowerCase());
       try {
-        const { open, merged, defaultBranch } = await repoPrs(slug, since);
+        const login = await me();
+        const found = await repoPrs(slug, since);
+        const { defaultBranch } = found;
+        const merged = found.merged.filter((pr) => mine(pr, login));
+        const open = found.open.filter((pr) => mine(pr, login) && Date.parse(pr.createdAt) >= start);
         const common = (pr) => ({ repo: slug, number: pr.number, url: pr.url, title: pr.title, base: pr.baseRefName, task: from.get(pr.url.toLowerCase()) ?? null });
         for (const pr of merged) items.push({ ...common(pr), state: "merged", merged_at: pr.mergedAt });
         for (const pr of open) {

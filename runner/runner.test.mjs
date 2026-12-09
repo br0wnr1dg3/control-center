@@ -535,10 +535,12 @@ async function dailyProject() {
 }
 const batches = () => db(`tasks?team_id=eq.${team.id}&labels=cs.{pr-review-batch}&select=*`);
 // What gh would say, without asking it.
-const fakeGh = (states = {}) => async (p) => ({ state: states[p.number] ?? "OPEN", isDraft: p.number === 99, title: `Change ${p.number}`, baseRefName: "staging" });
+const fakeGh = (states = {}, more = {}) => async (p) => ({ state: states[p.number] ?? "OPEN", isDraft: p.number === 99, title: `Change ${p.number}`, baseRefName: "staging", author: { login: "Owner" }, createdAt: "2030-01-01T00:00:00Z", ...more[p.number] });
+const me = async () => "owner";
 const fakeBase = async () => "staging";
 // The test evenings are years ahead, so look back far enough to see the tasks made today.
-const config = { dailyReviewHour: 18, dailyReviewDays: 10000 };
+// Most tests aren't about how new a PR is, so their window is wide open.
+const config = { dailyReviewHour: 18, dailyReviewDays: 10000, prWindowHours: 1e6 };
 
 test("linkedPrs: each PR once, oldest task first, none from agents still at work", () => {
   const prs = runner.linkedPrs([
@@ -557,7 +559,7 @@ test("the evening review is queued once, on weekday evenings, with the open PRs 
   await task({ project, status: "done", links: [pr(2), pr(99)] });
   await task({ project, status: "in_progress", links: [pr(3)] });
   await task({ status: "done", links: [pr(4)] }); // not in a daily project
-  const opts = { prInfo: fakeGh({ 2: "MERGED" }), repoBase: fakeBase, config };
+  const opts = { me, prInfo: fakeGh({ 2: "MERGED" }), repoBase: fakeBase, config };
   const day = nextThursday();
 
   assert.equal((await runner.queueDailyReviews({ ...opts, now: at(day, 17) })).length, 0, "before 6pm");
@@ -584,7 +586,7 @@ test("a second runner can't queue the same evening's review", async () => {
 test("an evening with no open PRs queues nothing", async () => {
   const project = await dailyProject();
   await task({ project, status: "done", links: [pr(5)] });
-  const queued = await runner.queueDailyReviews({ prInfo: fakeGh({ 5: "CLOSED" }), repoBase: fakeBase, config, now: at(nextThursday(), 18) });
+  const queued = await runner.queueDailyReviews({ me, prInfo: fakeGh({ 5: "CLOSED" }), repoBase: fakeBase, config, now: at(nextThursday(), 18) });
   assert.equal(queued.length, 0);
   assert.equal((await batches()).length, 0);
 });
@@ -597,11 +599,11 @@ const fakeRepoPrs = (calls = []) => async (slug, since) => {
   calls.push({ slug, since });
   return {
     defaultBranch: "main",
-    merged: [{ number: 20, title: "Merged change", url: `https://github.com/${slug}/pull/20`, baseRefName: "staging", mergedAt: "2030-01-10T02:00:00Z" }],
+    merged: [{ number: 20, title: "Merged change", url: `https://github.com/${slug}/pull/20`, baseRefName: "staging", author: { login: "owner" }, mergedAt: "2030-01-10T02:00:00Z" }],
     open: [
-      { number: 21, title: "Waiting change", url: `https://github.com/${slug}/pull/21`, baseRefName: "staging", isDraft: false, createdAt: "2030-01-09T00:00:00Z", statusCheckRollup: [{ conclusion: "SUCCESS" }] },
-      { number: 22, title: "Promotion", url: `https://github.com/${slug}/pull/22`, baseRefName: "main", isDraft: false, createdAt: "2030-01-09T00:00:00Z", statusCheckRollup: [] },
-      { number: 23, title: "Half done", url: `https://github.com/${slug}/pull/23`, baseRefName: "staging", isDraft: true, createdAt: "2030-01-09T00:00:00Z", statusCheckRollup: [{ status: "IN_PROGRESS", conclusion: "" }] },
+      { number: 21, title: "Waiting change", url: `https://github.com/${slug}/pull/21`, baseRefName: "staging", author: { login: "owner" }, isDraft: false, createdAt: "2030-01-09T00:00:00Z", statusCheckRollup: [{ conclusion: "SUCCESS" }] },
+      { number: 22, title: "Promotion", url: `https://github.com/${slug}/pull/22`, baseRefName: "main", author: { login: "owner" }, isDraft: false, createdAt: "2030-01-09T00:00:00Z", statusCheckRollup: [] },
+      { number: 23, title: "Half done", url: `https://github.com/${slug}/pull/23`, baseRefName: "staging", author: { login: "owner" }, isDraft: true, createdAt: "2030-01-09T00:00:00Z", statusCheckRollup: [{ status: "IN_PROGRESS", conclusion: "" }] },
     ],
   };
 };
@@ -624,7 +626,7 @@ test("the evening report lists what merged and what's open, once, after the revi
     body: { title: "Review", kind: "agent", status: "in_progress", team_id: team.id, labels: ["pr-review-batch"], scheduled_on: new Date(2030, 0, day).toLocaleDateString("en-CA"), source: "test" },
   });
   const calls = [];
-  const opts = { repoPrs: fakeRepoPrs(calls), config: { ...config, reportWaitHours: 3 } };
+  const opts = { me, repoPrs: fakeRepoPrs(calls), config: { ...config, reportWaitHours: 3 } };
 
   assert.equal((await runner.writeDailyReports({ ...opts, now: at(day, 17) })).length, 0, "before 6pm");
   assert.equal((await runner.writeDailyReports({ ...opts, now: at(day, 19) })).length, 0, "the review is still running");
@@ -654,12 +656,12 @@ test("a review that runs late doesn't hold the report up all night, and a quiet 
     body: { title: "Review", kind: "agent", status: "in_progress", team_id: team.id, labels: ["pr-review-batch"], scheduled_on: new Date(2030, 0, day).toLocaleDateString("en-CA"), source: "test" },
   });
   const before = (await reports()).length;
-  const [late] = await runner.writeDailyReports({ repoPrs: fakeRepoPrs(), config: { ...config, reportWaitHours: 3 }, now: at(day, 21) });
+  const [late] = await runner.writeDailyReports({ me, repoPrs: fakeRepoPrs(), config: { ...config, reportWaitHours: 3 }, now: at(day, 21) });
   assert.match(late.notes, /still running/);
   assert.equal((await reports()).length, before + 1);
 
   const quiet = async () => ({ defaultBranch: "main", merged: [], open: [] });
-  assert.equal((await runner.writeDailyReports({ repoPrs: quiet, config: { ...config, reportWaitHours: 3 }, now: at(nextThursday(), 18) })).length, 0);
+  assert.equal((await runner.writeDailyReports({ me, repoPrs: quiet, config: { ...config, reportWaitHours: 3 }, now: at(nextThursday(), 18) })).length, 0);
   assert.equal((await reports()).length, before + 1);
 });
 
@@ -677,16 +679,55 @@ test("a team can name the repos its evenings cover", async () => {
   await db(`teams?id=eq.${team.id}`, { method: "PATCH", body: { pr_repos: [`kept-${stamp}`] } });
   try {
     const day = nextThursday();
-    const [queued] = await runner.queueDailyReviews({ prInfo: fakeGh(), repoBase: fakeBase, config, now: at(day, 18) });
+    const [queued] = await runner.queueDailyReviews({ me, prInfo: fakeGh(), repoBase: fakeBase, config, now: at(day, 18) });
     assert.match(queued.description, /pull\/31:/);
     assert.doesNotMatch(queued.description, /pull\/32:/);
     await db(`tasks?id=eq.${queued.id}`, { method: "PATCH", body: { status: "done" } });
     const calls = [];
-    await runner.writeDailyReports({ repoPrs: fakeRepoPrs(calls), config: { ...config, reportWaitHours: 3 }, now: at(day, 19) });
+    await runner.writeDailyReports({ me, repoPrs: fakeRepoPrs(calls), config: { ...config, reportWaitHours: 3 }, now: at(day, 19) });
     assert.deepEqual(calls.map((c) => c.slug), [kept]);
   } finally {
     await db(`teams?id=eq.${team.id}`, { method: "PATCH", body: { pr_repos: [] } });
   }
+});
+
+test("the evenings are about the owner's own PRs, and only the new ones", async () => {
+  const thu = new Date(2030, 0, nextThursday(), 18);
+  assert.equal(thu.getTime() - runner.prWindowStart(thu, { prWindowHours: 24 }), 24 * 3600000);
+  const mon = new Date(thu.getTime() + 4 * 86400000);
+  assert.equal(mon.getTime() - runner.prWindowStart(mon, { prWindowHours: 24 }), 72 * 3600000, "Monday reaches back over the weekend");
+
+  const project = await dailyProject();
+  const ago = (h) => new Date(thu.getTime() - h * 3600000).toISOString();
+  await task({ project, status: "done", links: [pr(41), pr(42), pr(43)] });
+  const late = await task({ project, status: "done", links: [pr(44)] }); // still at work last night, finished since
+  await db(`tasks?id=eq.${late.id}`, { method: "PATCH", body: { completed_at: ago(20) } });
+  const narrow = { ...config, prWindowHours: 24 };
+  const gh = fakeGh({}, {
+    41: { createdAt: ago(2) },
+    42: { createdAt: ago(2), author: { login: "teammate" } },
+    43: { createdAt: ago(30) },
+    44: { createdAt: ago(25) },
+  });
+  const [queued] = await runner.queueDailyReviews({ me, prInfo: gh, repoBase: fakeBase, config: narrow, now: thu });
+  assert.match(queued.description, /pull\/41:/);
+  assert.match(queued.description, /pull\/44:/, `CC-${late.id} finished inside the window`);
+  assert.doesNotMatch(queued.description, /pull\/(42|43):/);
+  await db(`tasks?id=eq.${queued.id}`, { method: "PATCH", body: { status: "done" } });
+
+  const slug = `acme/mine-${stamp}`;
+  await db("repos", { method: "POST", body: { team_id: team.id, name: `mine-${stamp}`, path: `/tmp/mine-${stamp}`, github_url: `https://github.com/${slug}` } });
+  const one = (number, login, more) => ({ number, title: `PR ${number}`, url: `https://github.com/${slug}/pull/${number}`, baseRefName: "staging", author: { login }, ...more });
+  const repoPrs = async (s) =>
+    s === slug
+      ? {
+          defaultBranch: "main",
+          merged: [one(51, "owner", { mergedAt: ago(1) }), one(52, "teammate", { mergedAt: ago(1) })],
+          open: [one(53, "Owner", { createdAt: ago(3), statusCheckRollup: [] }), one(54, "owner", { createdAt: ago(200), statusCheckRollup: [] }), one(55, "teammate", { createdAt: ago(3), statusCheckRollup: [] })],
+        }
+      : { defaultBranch: "main", merged: [], open: [] };
+  const [report] = await runner.writeDailyReports({ me, repoPrs, config: { ...narrow, reportWaitHours: 3 }, now: thu });
+  assert.deepEqual(report.items.map((i) => i.number).sort(), [51, 53]);
 });
 
 test("daily projects' sessions open the PR and leave the merging to the evening", () => {
