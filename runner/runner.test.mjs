@@ -771,6 +771,7 @@ async function supportThread(fields = {}, draft = { follow_up: true }) {
 const threadOf = async (t) => (await db(`support_threads?task_id=eq.${t.id}&select=desired,owed,follow_up_queued_at`))[0];
 const taskOf = async (t) => (await db(`tasks?id=eq.${t.id}&select=kind,status`))[0];
 const landedWhen = (states) => async (p) => states[p.number] ?? "open";
+const noLinear = async () => null; // no credentials: the board's statuses decide
 
 test("a reply that promised a fix keeps the thread open until the fix lands, then an agent drafts the follow-up", async () => {
   const promised = await supportThread({ links: [pr(71)] });
@@ -779,10 +780,10 @@ test("a reply that promised a fix keeps the thread open until the fix lands, the
   assert.deepEqual([(await threadOf(answered)).desired, (await threadOf(answered)).owed], ["Resolved", false]);
 
   // Merged into staging only, or still open: nothing yet.
-  assert.deepEqual(await runner.queueSupportFollowUps({ landed: landedWhen({}) }), []);
+  assert.deepEqual(await runner.queueSupportFollowUps({ issues: noLinear, landed: landedWhen({}) }), []);
   assert.deepEqual(await taskOf(promised), { kind: "human", status: "ready" });
 
-  assert.deepEqual(await runner.queueSupportFollowUps({ landed: landedWhen({ 71: "landed", 72: "landed" }) }), [promised.id]);
+  assert.deepEqual(await runner.queueSupportFollowUps({ issues: noLinear, landed: landedWhen({ 71: "landed", 72: "landed" }) }), [promised.id]);
   assert.deepEqual(await taskOf(promised), { kind: "agent", status: "ready" });
   assert.deepEqual(await taskOf(answered), { kind: "human", status: "ready" });
   const [note] = await db(`task_comments?task_id=eq.${promised.id}&select=author,for_agent,body`);
@@ -793,7 +794,7 @@ test("a reply that promised a fix keeps the thread open until the fix lands, the
 
   // Once per reply, even when the agent hands it back without a draft.
   await db(`tasks?id=eq.${promised.id}`, { method: "PATCH", body: { kind: "human", status: "ready" } });
-  assert.deepEqual(await runner.queueSupportFollowUps({ landed: landedWhen({ 71: "landed" }) }), []);
+  assert.deepEqual(await runner.queueSupportFollowUps({ issues: noLinear, landed: landedWhen({ 71: "landed" }) }), []);
 
   // The follow-up it drafts is a draft like any other, and sending it resolves the thread.
   await db("email_drafts", { method: "POST", body: { task_id: promised.id, inbox_id: SUPPORT_INBOX, thread_id: promised.external_ref.id, in_reply_to: "<x@mail>", body: "Hi,\n\nThis is fixed." } });
@@ -813,15 +814,40 @@ test("the follow-up waits for every PR and ticket, and marking the task done is 
   const [later] = await db("tasks", { method: "POST", body: { title: "Change the message", kind: "agent", status: "in_progress", team_id: team.id, parent_id: early.id } });
   const gh = landedWhen({ 81: "landed", 83: "landed", 84: "closed" });
 
-  assert.deepEqual(await runner.queueSupportFollowUps({ landed: gh }), []);
+  assert.deepEqual(await runner.queueSupportFollowUps({ issues: noLinear, landed: gh }), []);
 
   await db(`tasks?id=eq.${work.id}`, { method: "PATCH", body: { status: "done" } });
   await db(`tasks?id=eq.${byHand.id}`, { method: "PATCH", body: { status: "done" } });
-  assert.deepEqual((await runner.queueSupportFollowUps({ landed: gh })).sort(), [ticketed.id, byHand.id].sort());
+  assert.deepEqual((await runner.queueSupportFollowUps({ issues: noLinear, landed: gh })).sort(), [ticketed.id, byHand.id].sort());
   assert.match((await db(`task_comments?task_id=eq.${byHand.id}&select=body`))[0].body, /^This task was marked done\./);
   assert.deepEqual(await taskOf(two), { kind: "human", status: "ready" });
   assert.deepEqual(await taskOf(abandoned), { kind: "human", status: "ready" });
   assert.deepEqual(await taskOf(early), { kind: "human", status: "done" });
   await db(`tasks?id=eq.${later.id}`, { method: "PATCH", body: { status: "done" } });
-  assert.deepEqual(await runner.queueSupportFollowUps({ landed: gh }), [early.id]);
+  assert.deepEqual(await runner.queueSupportFollowUps({ issues: noLinear, landed: gh }), [early.id]);
+});
+
+test("closing the work's Linear issue is what sends the follow-up, whatever the board says", async () => {
+  const linearUrl = (id) => ({ title: id, url: `https://linear.app/acme/issue/${id}/send-the-surveys` });
+  // A person's job, tracked as an issue related to the support ticket, with a task on the board nobody ticks.
+  const byHand = await supportThread({ links: [pr(91)] });
+  await db(`support_tickets?task_id=eq.${byHand.id}`, { method: "PATCH", body: { identifier: "SUP-91" } });
+  const [chore] = await db("tasks", { method: "POST", body: { title: "Send the surveys", kind: "human", status: "ready", team_id: team.id, parent_id: byHand.id, links: [linearUrl("ENG-5")] } });
+  // An issue someone related to the ticket by hand in Linear, with no task at all.
+  const related = await supportThread();
+  await db(`support_tickets?task_id=eq.${related.id}`, { method: "PATCH", body: { identifier: "SUP-92" } });
+  const ticket = async (t) => (await db(`support_tickets?task_id=eq.${t.id}&select=linear_id`))[0].linear_id;
+  const tickets = { [await ticket(byHand)]: ["ENG-5"], [await ticket(related)]: ["ENG-6", "ENG-7"] };
+  const linearSays = (states) => async (ticketId, refs) =>
+    [...new Set([...(tickets[ticketId] ?? []), ...refs])].map((identifier) => ({ id: `id-${identifier}`, identifier, state: states[identifier] ?? "started" }));
+  const gh = landedWhen({ 91: "landed" });
+
+  // The PR has landed, but the issues are open.
+  assert.deepEqual(await runner.queueSupportFollowUps({ landed: gh, issues: linearSays({ "ENG-6": "completed" }) }), []);
+
+  const queued = await runner.queueSupportFollowUps({ landed: gh, issues: linearSays({ "ENG-5": "completed", "ENG-6": "completed", "ENG-7": "canceled" }) });
+  assert.deepEqual(queued.sort(), [byHand.id, related.id].sort());
+  assert.deepEqual(await taskOf(chore), { kind: "human", status: "done" });
+  assert.match((await db(`task_comments?task_id=eq.${byHand.id}&select=body`))[0].body, /^The work for this thread has been merged into production's branch \(PR #91\)\. ENG-5 was closed in Linear\./);
+  assert.match((await db(`task_comments?task_id=eq.${related.id}&select=body`))[0].body, /^ENG-6 was closed in Linear\./);
 });

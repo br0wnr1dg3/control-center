@@ -303,6 +303,37 @@ async function openIssue(task) {
   }
 }
 
+// The Linear issues a support thread's work is tracked in: the ones related to its support ticket there
+// (by the sync, or by a person relating one by hand) and any others its tasks point at. People keep
+// Linear up to date, not the board, so these say when the work a reply promised is finished
+// (runner.mjs queueSupportFollowUps). Null without credentials.
+export const SUPPORT_WORK = `query SupportWork($id: String!) {
+  issue(id: $id) {
+    relations(first: 50) { nodes { type relatedIssue { id identifier state { type } } } }
+    inverseRelations(first: 50) { nodes { type issue { id identifier state { type } } } }
+  }
+}`;
+export const ISSUE_STATE = `query IssueState($id: String!) {
+  issue(id: $id) { id identifier state { type } }
+}`;
+
+export async function supportWork(ticketId, refs = []) {
+  if (!(await hasCredentials())) return null;
+  const found = new Map();
+  const add = (i) => i && found.set(i.id, { id: i.id, identifier: i.identifier, state: i.state?.type ?? null });
+  if (ticketId) {
+    const { issue } = await linear(SUPPORT_WORK, { id: ticketId });
+    const counts = (r) => r.type === "related" || r.type === "blocks"; // not duplicates or look-alikes
+    for (const r of issue?.relations?.nodes ?? []) if (counts(r)) add(r.relatedIssue);
+    for (const r of issue?.inverseRelations?.nodes ?? []) if (counts(r)) add(r.issue);
+  }
+  for (const ref of refs) {
+    if ([...found.values()].some((i) => i.id === ref || i.identifier === ref)) continue;
+    add((await linear(ISSUE_STATE, { id: ref })).issue);
+  }
+  return [...found.values()];
+}
+
 export async function openIssues(db, log = () => {}, retry = false) {
   const pending = await db("tasks?external_ref->>source=eq.linear&external_ref->>pending=eq.true&status=in.(new,ready)&select=id,title,description,priority,status,external_ref");
   const todo = pending.filter((t) => retry || !openFailed.has(t.id));
