@@ -16,7 +16,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { syncLinear } from "./linear.mjs";
+import { supportWork, syncLinear } from "./linear.mjs";
 
 const run = promisify(execFile);
 
@@ -1435,19 +1435,35 @@ const FOLLOW_UP_NOTE = (why) =>
   "If it is, save a short follow-up with draft_reply saying what was done, in their terms, without follow_up. " +
   "If part of it is still missing, or needs a person to do something, draft nothing: say what is missing in a comment. Either way hand the task back for review as before.";
 
+const LINEAR_ISSUE = /^https:\/\/linear\.app\/[^/]+\/issue\/([A-Z][A-Z0-9]*-\d+)/;
+// The Linear issue a task stands for: the one it was opened as, or one it links.
+const linearRef = (t) =>
+  (t.external_ref?.source === "linear" && !t.external_ref.pending && t.external_ref.linear_id) ||
+  (t.links ?? []).map((l) => LINEAR_ISSUE.exec(l.url ?? "")?.[1]).find(Boolean) ||
+  null;
+const finished = (state) => state === "completed" || state === "canceled";
+
 // A sent reply drafted with follow_up leaves its thread owing the requester an answer (support_threads.owed).
-// Once its tickets' tasks are done and every PR on them has landed, or (with no PR) a person has marked the
-// task done, the task goes back to an agent to draft that answer. Once per reply: if the agent finds the
-// work isn't live after all, a person takes it from the comment it leaves.
-export async function queueSupportFollowUps({ landed = ghLanded } = {}) {
-  const owed = await db("support_threads?owed=is.true&follow_up_queued_at=is.null&select=task_id,sent_draft,status,kind");
+// The work is finished when every Linear issue tied to the thread is closed there (the ones related to its
+// support ticket, and its tasks' own), its other tasks are done and no PR on them is still on its way to
+// production. Then, given something to report (a PR that landed, an issue closed, or the task itself marked
+// done), the task goes back to an agent to draft that answer. Once per reply: if the agent finds the work
+// isn't live after all, a person takes it from the comment it leaves.
+export async function queueSupportFollowUps({ landed = ghLanded, issues = supportWork } = {}) {
+  const owed = await db("support_threads?owed=is.true&follow_up_queued_at=is.null&select=task_id,sent_draft,status,kind,linear_id,identifier");
   const queued = [];
   for (const thread of owed) {
     const waiting = thread.status === "done" || (thread.status === "ready" && thread.kind === "human");
     if (!waiting) continue; // an agent has it, or it was never approved
     try {
-      const tasks = await db(`tasks?or=(id.eq.${thread.task_id},parent_id.eq.${thread.task_id})&status=neq.cancelled&select=id,status,kind,links`);
-      if (tasks.some((t) => t.id !== thread.task_id && t.status !== "done")) continue; // its ticket's work is still going
+      const tasks = await db(`tasks?or=(id.eq.${thread.task_id},parent_id.eq.${thread.task_id})&status=neq.cancelled&select=id,status,kind,links,external_ref`);
+      const children = tasks.filter((t) => t.id !== thread.task_id);
+      const refs = new Map(children.map((t) => [t.id, linearRef(t)]));
+      // Linear is where people record that work is finished; without it the board's own statuses decide.
+      const tracked = await Promise.resolve(issues(thread.identifier ? thread.linear_id : null, [...refs.values()].filter(Boolean))).catch((err) => (log(`support follow-up for CC-${thread.task_id}: Linear: ${err.message}`), null));
+      const stateOf = (t) => tracked?.find((i) => i.id === refs.get(t.id) || i.identifier === refs.get(t.id))?.state;
+      if (children.some((t) => (stateOf(t) ? !finished(stateOf(t)) : t.status !== "done"))) continue; // still going
+      if (tracked?.some((i) => !finished(i.state))) continue;
       const prs = new Map();
       for (const t of tasks) for (const l of t.links ?? []) {
         const m = PR_URL.exec(l.url ?? "");
@@ -1456,9 +1472,11 @@ export async function queueSupportFollowUps({ landed = ghLanded } = {}) {
       const states = await Promise.all([...prs.values()].map(async (pr) => ({ ...pr, state: await landed(pr) })));
       if (states.some((p) => p.state === "open")) continue;
       const done = states.filter((p) => p.state === "landed");
-      const why = done.length
-        ? `The work for this thread has been merged into production's branch (${done.map((p) => `PR #${p.number}`).join(", ")}).`
-        : thread.status === "done" && "This task was marked done.";
+      const closed = (tracked ?? []).filter((i) => i.state === "completed");
+      const why = [
+        done.length && `The work for this thread has been merged into production's branch (${done.map((p) => `PR #${p.number}`).join(", ")}).`,
+        closed.length && `${closed.map((i) => i.identifier).join(", ")} ${closed.length > 1 ? "were" : "was"} closed in Linear.`,
+      ].filter(Boolean).join(" ") || (thread.status === "done" && "This task was marked done.");
       if (!why) continue;
       // The claim: only one runner, and only one poll, gets the row back.
       const claimed = await db(`email_drafts?id=eq.${thread.sent_draft}&follow_up_queued_at=is.null`, {
@@ -1468,6 +1486,12 @@ export async function queueSupportFollowUps({ landed = ghLanded } = {}) {
       await db("task_comments", { method: "POST", body: { task_id: thread.task_id, author: "claude", for_agent: true, body: FOLLOW_UP_NOTE(why) } });
       await db(`tasks?id=eq.${thread.task_id}`, { method: "PATCH", body: { kind: "agent", status: "ready", question: null } });
       await db("task_events", { method: "POST", body: { task_id: thread.task_id, kind: "status", actor: "runner", body: `handed back to an agent for the follow-up: ${why}` } });
+      // The board follows Linear: a person's task for an issue closed there is finished too.
+      for (const t of children) {
+        if (t.kind === "human" && ["new", "ready"].includes(t.status) && finished(stateOf(t))) {
+          await db(`tasks?id=eq.${t.id}&status=eq.${t.status}`, { method: "PATCH", body: { status: stateOf(t) === "completed" ? "done" : "cancelled" }, prefer: "return=minimal" });
+        }
+      }
       queued.push(thread.task_id);
     } catch (err) {
       log(`support follow-up for CC-${thread.task_id}:`, err.message);
