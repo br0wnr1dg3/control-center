@@ -544,6 +544,11 @@ test("Slack hears once an evening where each open support thread stands", async 
     const queued = await send({ subject: "Login fails", text: "Login is broken and shows an error for every coach." });
     const closed = await send({ subject: "Old question", text: "How do I reset a password?" });
     ok(await db.from("tasks").update({ status: "done" }).eq("id", closed.task.id).select());
+    // A reply that promised a fix: sent, and the thread stays open until someone goes back to them.
+    const promised = await send({ subject: "Surveys missing", text: "The survey is broken: nobody received it and it shows an error." });
+    await tool("draft_reply", { id: promised.task.id, body: "Hi,\n\nA fix is in progress.\n\nThanks", follow_up: true });
+    ok(await db.from("email_messages").update({ received_at: new Date(Date.now() - 3 * 86400000).toISOString() }).eq("task_id", promised.task.id).select());
+    ok(await db.from("email_drafts").update({ status: "sent", sent_at: new Date(Date.now() - 2 * 86400000).toISOString() }).eq("task_id", promised.task.id).eq("status", "draft").select());
     ok(await db.rpc("ensure_support_tickets"));
     ok(await db.from("support_tickets").update({ identifier: "SUP-7", url: "https://linear.app/x/issue/SUP-7" }).eq("task_id", drafted.task.id).select());
     ok(await db.from("support_updates").delete().eq("team_id", team.id).select());
@@ -559,6 +564,7 @@ test("Slack hears once an evening where each open support thread stands", async 
     assert.match(text, new RegExp(`• CC-${held.task.id} [^\\n]*Broken page · from Sam Stranger · sender not verified`));
     assert.match(text, /\*Being worked on \(1\)\*/);
     assert.match(text, new RegExp(`• CC-${queued.task.id} [^\\n]*Login fails`));
+    assert.match(text, new RegExp(`\\*With engineering \\(1\\)\\*\\n• CC-${promised.task.id} [^\\n]*Surveys missing · from Dana Client · follow-up promised 2 days ago`));
     assert.match(text, /\*Resolved since the last update \(\d+\)\*/);
     assert.match(text, new RegExp(`• CC-${closed.task.id} [^\\n]*Old question`));
     assert.ok(text.indexOf("Reply drafted") < text.indexOf("Needs a decision") && text.indexOf("Needs a decision") < text.indexOf("Resolved since"), text);

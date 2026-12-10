@@ -413,9 +413,10 @@ export function buildServer(env: Env) {
         id: taskId,
         body: z.string().min(1).max(50000).describe("The whole reply as a plain-text email, from the greeting (always just \"Hi,\", no name) to the sign-off. Brief: the answer first, then short \"- \" lines when there are several points, usually under 120 words. No Markdown beyond those list lines."),
         awaits_reply: z.boolean().optional().describe("true when the reply asks the requester for something you need before their request can be finished (a screenshot, which client, a choice). Their support ticket then waits on them once the reply is sent, instead of being resolved."),
+        follow_up: z.boolean().optional().describe("true when the reply tells the requester that something is still to come: a fix in progress, a change with the team, something you'll look at or do. Their ticket then stays open once the reply is sent, and when that work has landed this task comes back for a short follow-up telling them it is done. Leave it out when the reply is the whole answer, including a follow-up that reports the work finished."),
       }),
     },
-    async ({ id, body, awaits_reply }) => {
+    async ({ id, body, awaits_reply, follow_up }) => {
       const { data: task, error } = await db.from("tasks").select("id,external_ref,requested_by").eq("id", id).maybeSingle();
       if (error) return fail(error.message);
       const ref = task?.external_ref as { source?: string; id?: string; inbox_id?: string; message_id?: string } | null;
@@ -442,7 +443,7 @@ export function buildServer(env: Env) {
       await db.from("email_drafts").update({ status: "superseded" }).eq("task_id", id).eq("status", "draft");
       const { data: draft, error: saveError } = await db
         .from("email_drafts")
-        .insert({ task_id: id, inbox_id: ref.inbox_id, thread_id: ref.id, in_reply_to: ref.message_id, body, agentmail_draft_id: mailDraft, awaits_reply: awaits_reply ?? false })
+        .insert({ task_id: id, inbox_id: ref.inbox_id, thread_id: ref.id, in_reply_to: ref.message_id, body, agentmail_draft_id: mailDraft, awaits_reply: awaits_reply ?? false, follow_up: follow_up ?? false })
         .select("id,created_at")
         .single();
       if (saveError) return fail(saveError.message);

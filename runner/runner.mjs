@@ -216,8 +216,9 @@ const undeliveredComments = async (taskId) =>
   withAttachments(
     taskId,
     await db(
-      // The owner's and reviewers' words, and a requester's email replies (for_agent; support.ts).
-      `task_comments?task_id=eq.${taskId}&or=(author.in.(me,reviewer),and(author.eq.external,for_agent.is.true))&delivered_at=is.null&order=created_at&select=id,author,author_name,body,attachments`,
+      // The owner's and reviewers' words, a requester's email replies (for_agent; support.ts) and the
+      // runner's own notes to the session (queueSupportFollowUps).
+      `task_comments?task_id=eq.${taskId}&or=(author.in.(me,reviewer),and(author.in.(external,claude),for_agent.is.true))&delivered_at=is.null&order=created_at&select=id,author,author_name,body,attachments`,
     ),
   );
 
@@ -281,12 +282,14 @@ export const formatComments = (comments) =>
         ? `Review from ${c.author_name ?? "the team"}: ${c.body}`
         : c.author === "external"
           ? `${c.author_name ?? "The requester"} (the requester, not ${OWNER}) ${c.body}`
-          : `${OWNER} on the board: ${c.body}`,
+          : c.author === "claude"
+            ? `Control Center: ${c.body}`
+            : `${OWNER} on the board: ${c.body}`,
     )
     .join(" | ");
 
 // Only the owner's or a reviewer's words answer a question the session is waiting on.
-export const answersQuestion = (comments) => comments.some((c) => c.author !== "external");
+export const answersQuestion = (comments) => comments.some((c) => c.author === "me" || c.author === "reviewer");
 
 // ---------- Prompt + launch ----------
 
@@ -1409,9 +1412,74 @@ export async function writeDailyReports({ now = new Date(), repoPrs = ghRepoPrs,
   return written;
 }
 
+// ---------- Support: going back to the requester when the promised work has landed ----------
+
+// Whether a PR's change is in its repo's default branch: merged there, or merged into a branch (staging,
+// say) that has since been promoted. The default branch is what production is deployed from.
+async function ghLanded(pr) {
+  const json = async (args) => JSON.parse((await run("gh", args)).stdout);
+  const [info, repo] = await Promise.all([
+    json(["pr", "view", pr.url, "--json", "state,baseRefName,mergeCommit"]),
+    json(["repo", "view", pr.repo, "--json", "defaultBranchRef"]),
+  ]);
+  if (info.state !== "MERGED") return info.state === "CLOSED" ? "closed" : "open";
+  const main = repo.defaultBranchRef?.name;
+  if (!main || info.baseRefName === main) return "landed";
+  const { status } = await json(["api", `repos/${pr.repo}/compare/${main}...${info.mergeCommit.oid}`]);
+  return status === "behind" || status === "identical" ? "landed" : "open";
+}
+
+const FOLLOW_UP_NOTE = (why) =>
+  `${why} The last reply on this thread told the requester something was still to come, and nobody has gone back to them. ` +
+  "Check, reading only, that what it promised is now true in production (the change is deployed, and it worked for the people or records they named). " +
+  "If it is, save a short follow-up with draft_reply saying what was done, in their terms, without follow_up. " +
+  "If part of it is still missing, or needs a person to do something, draft nothing: say what is missing in a comment. Either way hand the task back for review as before.";
+
+// A sent reply drafted with follow_up leaves its thread owing the requester an answer (support_threads.owed).
+// Once every PR on the task and its tickets has landed, with none still open, or a person has marked the
+// task done, the task goes back to an agent to draft that answer. Once per reply: if the agent finds the
+// work isn't live after all, a person takes it from the comment it leaves.
+export async function queueSupportFollowUps({ landed = ghLanded } = {}) {
+  const owed = await db("support_threads?owed=is.true&follow_up_queued_at=is.null&select=task_id,sent_draft,status,kind");
+  const queued = [];
+  for (const thread of owed) {
+    const waiting = thread.status === "done" || (thread.status === "ready" && thread.kind === "human");
+    if (!waiting) continue; // an agent has it, or it was never approved
+    try {
+      const tasks = await db(`tasks?or=(id.eq.${thread.task_id},parent_id.eq.${thread.task_id})&status=neq.cancelled&select=id,status,kind,links`);
+      let why = thread.status === "done" ? "This task was marked done." : null;
+      if (!why) {
+        if (tasks.some((t) => t.id !== thread.task_id && t.status !== "done")) continue; // its ticket's work is still going
+        const prs = new Map();
+        for (const t of tasks) for (const l of t.links ?? []) {
+          const m = PR_URL.exec(l.url ?? "");
+          if (m) prs.set(m[0].toLowerCase(), { repo: m[1], number: Number(m[2]), url: m[0] });
+        }
+        const states = await Promise.all([...prs.values()].map(async (pr) => ({ ...pr, state: await landed(pr) })));
+        const done = states.filter((p) => p.state === "landed");
+        if (!done.length || states.some((p) => p.state === "open")) continue;
+        why = `The work for this thread has been merged into production's branch (${done.map((p) => `PR #${p.number}`).join(", ")}).`;
+      }
+      // The claim: only one runner, and only one poll, gets the row back.
+      const claimed = await db(`email_drafts?id=eq.${thread.sent_draft}&follow_up_queued_at=is.null`, {
+        method: "PATCH", body: { follow_up_queued_at: new Date().toISOString() }, prefer: "return=representation",
+      });
+      if (!claimed?.length) continue;
+      await db("task_comments", { method: "POST", body: { task_id: thread.task_id, author: "claude", for_agent: true, body: FOLLOW_UP_NOTE(why) } });
+      await db(`tasks?id=eq.${thread.task_id}`, { method: "PATCH", body: { kind: "agent", status: "ready", question: null } });
+      await db("task_events", { method: "POST", body: { task_id: thread.task_id, kind: "status", actor: "runner", body: `handed back to an agent for the follow-up: ${why}` } });
+      queued.push(thread.task_id);
+    } catch (err) {
+      log(`support follow-up for CC-${thread.task_id}:`, err.message);
+    }
+  }
+  return queued;
+}
+
 export async function tick() {
   await queueDailyReviews().catch((err) => log("daily review:", err.message));
   await writeDailyReports().catch((err) => log("pr report:", err.message));
+  await queueSupportFollowUps().catch((err) => log("support follow-ups:", err.message));
   const tasks = await agentTasks();
   // priority 0 means none, so sort urgent (1) .. low (4) first and none last.
   // Within a priority, finish what has been started (review fixes) before a new edit.
