@@ -808,6 +808,9 @@ test("the follow-up waits for every PR and ticket, and marking the task done is 
   const [work] = await db("tasks", { method: "POST", body: { title: "Send late surveys", kind: "agent", status: "in_progress", team_id: team.id, parent_id: ticketed.id, links: [pr(83)] } });
   const byHand = await supportThread();
   const abandoned = await supportThread({ links: [pr(84)] });
+  // Marked done while its ticket's work is still going: not yet.
+  const early = await supportThread({ status: "done" });
+  const [later] = await db("tasks", { method: "POST", body: { title: "Change the message", kind: "agent", status: "in_progress", team_id: team.id, parent_id: early.id } });
   const gh = landedWhen({ 81: "landed", 83: "landed", 84: "closed" });
 
   assert.deepEqual(await runner.queueSupportFollowUps({ landed: gh }), []);
@@ -818,4 +821,7 @@ test("the follow-up waits for every PR and ticket, and marking the task done is 
   assert.match((await db(`task_comments?task_id=eq.${byHand.id}&select=body`))[0].body, /^This task was marked done\./);
   assert.deepEqual(await taskOf(two), { kind: "human", status: "ready" });
   assert.deepEqual(await taskOf(abandoned), { kind: "human", status: "ready" });
+  assert.deepEqual(await taskOf(early), { kind: "human", status: "done" });
+  await db(`tasks?id=eq.${later.id}`, { method: "PATCH", body: { status: "done" } });
+  assert.deepEqual(await runner.queueSupportFollowUps({ landed: gh }), [early.id]);
 });
