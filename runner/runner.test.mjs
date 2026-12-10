@@ -752,3 +752,70 @@ test("daily projects' sessions open the PR and leave the merging to the evening"
   assert.match(batch, /Decide on <N> held PR/);
   assert.ok(runner.isBatchReview({ labels: ["pr-review-batch"] }));
 });
+
+// ---------- Support: the follow-up once promised work has landed ----------
+
+const SUPPORT_INBOX = `follow-${stamp}@support.example`;
+let supportThreads = 0;
+async function supportThread(fields = {}, draft = { follow_up: true }) {
+  if (!supportThreads) await db("support_inboxes", { method: "POST", body: { inbox_id: SUPPORT_INBOX, team_id: team.id, linear_team: "SUP" } });
+  const id = `follow-${stamp}-${++supportThreads}`;
+  const [t] = await db("tasks", { method: "POST", body: {
+    title: "Bug: Surveys missing", kind: "human", status: "ready", team_id: team.id, source: "email", labels: ["support", "bug"],
+    external_ref: { source: "email", id, inbox_id: SUPPORT_INBOX, message_id: `<${id}@mail>` }, ...fields,
+  } });
+  await db("support_tickets", { method: "POST", body: { task_id: t.id } });
+  if (draft) await db("email_drafts", { method: "POST", body: { task_id: t.id, inbox_id: SUPPORT_INBOX, thread_id: id, in_reply_to: `<${id}@mail>`, body: "Hi,\n\nA fix is in progress.", status: "sent", sent_at: new Date().toISOString(), ...draft } });
+  return t;
+}
+const threadOf = async (t) => (await db(`support_threads?task_id=eq.${t.id}&select=desired,owed,follow_up_queued_at`))[0];
+const taskOf = async (t) => (await db(`tasks?id=eq.${t.id}&select=kind,status`))[0];
+const landedWhen = (states) => async (p) => states[p.number] ?? "open";
+
+test("a reply that promised a fix keeps the thread open until the fix lands, then an agent drafts the follow-up", async () => {
+  const promised = await supportThread({ links: [pr(71)] });
+  const answered = await supportThread({ links: [pr(72)] }, { follow_up: false });
+  assert.deepEqual([(await threadOf(promised)).desired, (await threadOf(promised)).owed], ["With engineering", true]);
+  assert.deepEqual([(await threadOf(answered)).desired, (await threadOf(answered)).owed], ["Resolved", false]);
+
+  // Merged into staging only, or still open: nothing yet.
+  assert.deepEqual(await runner.queueSupportFollowUps({ landed: landedWhen({}) }), []);
+  assert.deepEqual(await taskOf(promised), { kind: "human", status: "ready" });
+
+  assert.deepEqual(await runner.queueSupportFollowUps({ landed: landedWhen({ 71: "landed", 72: "landed" }) }), [promised.id]);
+  assert.deepEqual(await taskOf(promised), { kind: "agent", status: "ready" });
+  assert.deepEqual(await taskOf(answered), { kind: "human", status: "ready" });
+  const [note] = await db(`task_comments?task_id=eq.${promised.id}&select=author,for_agent,body`);
+  assert.deepEqual([note.author, note.for_agent], ["claude", true]);
+  assert.match(note.body, /PR #71.*draft_reply/s);
+  assert.match(runner.formatComments([note]), /^Control Center: The work for this thread/);
+  assert.equal(runner.answersQuestion([note]), false);
+
+  // Once per reply, even when the agent hands it back without a draft.
+  await db(`tasks?id=eq.${promised.id}`, { method: "PATCH", body: { kind: "human", status: "ready" } });
+  assert.deepEqual(await runner.queueSupportFollowUps({ landed: landedWhen({ 71: "landed" }) }), []);
+
+  // The follow-up it drafts is a draft like any other, and sending it resolves the thread.
+  await db("email_drafts", { method: "POST", body: { task_id: promised.id, inbox_id: SUPPORT_INBOX, thread_id: promised.external_ref.id, in_reply_to: "<x@mail>", body: "Hi,\n\nThis is fixed." } });
+  assert.equal((await threadOf(promised)).desired, "Reply ready");
+  await db(`email_drafts?task_id=eq.${promised.id}&status=eq.draft`, { method: "PATCH", body: { status: "sent", sent_at: new Date(Date.now() + 1000).toISOString() } });
+  assert.deepEqual([(await threadOf(promised)).desired, (await threadOf(promised)).owed], ["Resolved", false]);
+});
+
+test("the follow-up waits for every PR and ticket, and marking the task done is enough without one", async () => {
+  const two = await supportThread({ links: [pr(81), pr(82)] });
+  const ticketed = await supportThread();
+  const [work] = await db("tasks", { method: "POST", body: { title: "Send late surveys", kind: "agent", status: "in_progress", team_id: team.id, parent_id: ticketed.id, links: [pr(83)] } });
+  const byHand = await supportThread();
+  const abandoned = await supportThread({ links: [pr(84)] });
+  const gh = landedWhen({ 81: "landed", 83: "landed", 84: "closed" });
+
+  assert.deepEqual(await runner.queueSupportFollowUps({ landed: gh }), []);
+
+  await db(`tasks?id=eq.${work.id}`, { method: "PATCH", body: { status: "done" } });
+  await db(`tasks?id=eq.${byHand.id}`, { method: "PATCH", body: { status: "done" } });
+  assert.deepEqual((await runner.queueSupportFollowUps({ landed: gh })).sort(), [ticketed.id, byHand.id].sort());
+  assert.match((await db(`task_comments?task_id=eq.${byHand.id}&select=body`))[0].body, /^This task was marked done\./);
+  assert.deepEqual(await taskOf(two), { kind: "human", status: "ready" });
+  assert.deepEqual(await taskOf(abandoned), { kind: "human", status: "ready" });
+});

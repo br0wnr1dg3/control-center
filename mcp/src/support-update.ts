@@ -22,6 +22,8 @@ type Item = {
   held: boolean; // waiting for a person's go-ahead before anything starts
   drafted_at: string | null;
   resolved_at: string | null;
+  owed: boolean; // the last reply promised something and nobody has gone back to them
+  promised_at: string | null;
   inbox: string;
   thread: string;
 };
@@ -72,7 +74,7 @@ export function updateMessage(u: Claimed, now: Date, since: Date, env: Pick<Upda
     ["New", "Needs a decision", (i) => `${base(i)}${i.unverified ? " · sender not verified" : ""}`],
     ["Investigating", "Being worked on", base],
     ["Waiting on client", "Waiting on client", base],
-    ["With engineering", "With engineering", base],
+    ["With engineering", "With engineering", (i) => `${base(i)}${i.owed && i.promised_at ? ` · follow-up promised ${ago(i.promised_at, now)}` : ""}`],
     ["Resolved", "Resolved since the last update", base],
   ];
   const lines = [`*Support update* · ${escape(u.team_name)}`];
