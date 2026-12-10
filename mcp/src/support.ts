@@ -422,7 +422,7 @@ export async function handleSupportSent(env: EmailEnv, send: { inbox_id: string;
     .update({ status: "sent", sent_at: new Date().toISOString(), sent_by: "agentmail", sent_message_id: send.message_id })
     .eq("task_id", task.id)
     .eq("status", "draft")
-    .select("id,in_reply_to");
+    .select("id,in_reply_to,follow_up");
   const { data: noted } = await db.from("task_events").select("id").eq("task_id", task.id).eq("actor", "email").eq("body", `reply sent from the inbox (${send.message_id})`).limit(1);
   if (noted?.length) return new Response("Duplicate");
   await db.from("task_events").insert({ task_id: task.id, kind: "note", body: `reply sent from the inbox (${send.message_id})`, actor: "email" });
@@ -430,8 +430,9 @@ export async function handleSupportSent(env: EmailEnv, send: { inbox_id: string;
   const answered = sent?.[0]?.in_reply_to ?? (task.external_ref.message_id as string | undefined);
   if (answered) await labelMessage(env, inbox.inbox_id, answered, ["replied"], ["drafted"]);
   // A question or request handed back for review has nothing left once its reply is sent. A bug may
-  // still have a pull request to see through, so that one stays open for a person to close.
-  if (task.kind === "human" && task.status === "ready" && !(task.labels ?? []).includes("bug")) {
+  // still have a pull request to see through, so that one stays open for a person to close. So does a
+  // thread whose reply promised something (follow_up): closing it is how a person says that got done.
+  if (task.kind === "human" && task.status === "ready" && !(task.labels ?? []).includes("bug") && !sent?.[0]?.follow_up) {
     await db.from("tasks").update({ status: "done", completed_at: new Date().toISOString() }).eq("id", task.id);
     await db.from("task_events").insert({ task_id: task.id, kind: "status", body: "done: the reply was sent", actor: "email" });
   }

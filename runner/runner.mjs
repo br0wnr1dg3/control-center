@@ -1436,7 +1436,7 @@ const FOLLOW_UP_NOTE = (why) =>
   "If part of it is still missing, or needs a person to do something, draft nothing: say what is missing in a comment. Either way hand the task back for review as before.";
 
 // A sent reply drafted with follow_up leaves its thread owing the requester an answer (support_threads.owed).
-// Once every PR on the task and its tickets has landed, with none still open, or a person has marked the
+// Once its tickets' tasks are done and every PR on them has landed, or (with no PR) a person has marked the
 // task done, the task goes back to an agent to draft that answer. Once per reply: if the agent finds the
 // work isn't live after all, a person takes it from the comment it leaves.
 export async function queueSupportFollowUps({ landed = ghLanded } = {}) {
@@ -1447,19 +1447,19 @@ export async function queueSupportFollowUps({ landed = ghLanded } = {}) {
     if (!waiting) continue; // an agent has it, or it was never approved
     try {
       const tasks = await db(`tasks?or=(id.eq.${thread.task_id},parent_id.eq.${thread.task_id})&status=neq.cancelled&select=id,status,kind,links`);
-      let why = thread.status === "done" ? "This task was marked done." : null;
-      if (!why) {
-        if (tasks.some((t) => t.id !== thread.task_id && t.status !== "done")) continue; // its ticket's work is still going
-        const prs = new Map();
-        for (const t of tasks) for (const l of t.links ?? []) {
-          const m = PR_URL.exec(l.url ?? "");
-          if (m) prs.set(m[0].toLowerCase(), { repo: m[1], number: Number(m[2]), url: m[0] });
-        }
-        const states = await Promise.all([...prs.values()].map(async (pr) => ({ ...pr, state: await landed(pr) })));
-        const done = states.filter((p) => p.state === "landed");
-        if (!done.length || states.some((p) => p.state === "open")) continue;
-        why = `The work for this thread has been merged into production's branch (${done.map((p) => `PR #${p.number}`).join(", ")}).`;
+      if (tasks.some((t) => t.id !== thread.task_id && t.status !== "done")) continue; // its ticket's work is still going
+      const prs = new Map();
+      for (const t of tasks) for (const l of t.links ?? []) {
+        const m = PR_URL.exec(l.url ?? "");
+        if (m) prs.set(m[0].toLowerCase(), { repo: m[1], number: Number(m[2]), url: m[0] });
       }
+      const states = await Promise.all([...prs.values()].map(async (pr) => ({ ...pr, state: await landed(pr) })));
+      if (states.some((p) => p.state === "open")) continue;
+      const done = states.filter((p) => p.state === "landed");
+      const why = done.length
+        ? `The work for this thread has been merged into production's branch (${done.map((p) => `PR #${p.number}`).join(", ")}).`
+        : thread.status === "done" && "This task was marked done.";
+      if (!why) continue;
       // The claim: only one runner, and only one poll, gets the row back.
       const claimed = await db(`email_drafts?id=eq.${thread.sent_draft}&follow_up_queued_at=is.null`, {
         method: "PATCH", body: { follow_up_queued_at: new Date().toISOString() }, prefer: "return=representation",
