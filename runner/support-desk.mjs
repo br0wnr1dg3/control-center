@@ -43,10 +43,11 @@ export function assessment(row, children, issues, prs, now = Date.now()) {
       ...prs.map((p) => p.updated_at),
     ].map((d) => Date.parse(d) || 0),
   );
-  const unavailable = draft && ["missing","unknown"].includes(row.inbox_check);
+  const unavailable = draft && ["missing", "unknown"].includes(row.inbox_check);
   const stale =
     draft &&
-    (unavailable || now - Date.parse(row.drafted_at) > day ||
+    (unavailable ||
+      now - Date.parse(row.drafted_at) > day ||
       [...prs, ...issues].some((x) => Date.parse(x.updated_at) > Date.parse(row.drafted_at)));
   const untracked = !engineering && !human && (row.owed || (draft && row.labels.includes("bug") && !row.draft_question));
   function engineeringStage() {
@@ -57,7 +58,7 @@ export function assessment(row, children, issues, prs, now = Date.now()) {
     if (abandoned) return "PR closed without merge";
     if (landed) return "Merged to production branch, deployment unconfirmed";
     if (approval) return "Approval required";
-    if (coding || open.some(i => i.state === "started")) return "Work started";
+    if (coding || open.some((i) => i.state === "started")) return "Work started";
     if (queued || open.length) return "Queued";
     return issues.length ? "Linked work closed" : "No linked engineering work";
   }
@@ -72,7 +73,9 @@ export function assessment(row, children, issues, prs, now = Date.now()) {
     attention = false;
   } else if (row.blocked_draft || row.sender_verified === false) {
     phase = "Needs decision";
-    action = row.blocked_draft ? "Hold draft. Check recipient against approved senders" : "Hold request. Ask for a verified email from an approved sender";
+    action = row.blocked_draft
+      ? "Hold draft. Check recipient against approved senders"
+      : "Hold request. Ask for a verified email from an approved sender";
   } else if (row.status === "new" || row.status === "needs_you" || approval || human || missing || abandoned) {
     phase = "Needs decision";
     action =
@@ -135,7 +138,7 @@ export function assessment(row, children, issues, prs, now = Date.now()) {
       (queued && now - progress > 30 * 60000));
   if (stuck && !attention) {
     owner = "Support";
-    action = queued || row.status === "ready" && row.kind === "agent" ? "Check runner pickup" : "Check stalled work";
+    action = queued || (row.status === "ready" && row.kind === "agent") ? "Check runner pickup" : "Check stalled work";
   }
   if (untracked && draft && phase === "Reply ready") action = "Check for a linked fix before sending";
   const flags = [
@@ -162,7 +165,14 @@ export function assessment(row, children, issues, prs, now = Date.now()) {
     stage,
     flags,
     stale,
-    communication: (row.blocked_draft ? "Draft on hold" : unavailable ? "Draft unconfirmed" : row.inbox_check === "edited" ? "Edited in AgentMail" : communication) + (owed ? " · update owed" : ""),
+    communication:
+      (row.blocked_draft
+        ? "Draft on hold"
+        : unavailable
+          ? "Draft unconfirmed"
+          : row.inbox_check === "edited"
+            ? "Edited in AgentMail"
+            : communication) + (owed ? " · update owed" : ""),
     activity: new Date(progress).toISOString(),
     issues,
     prs,
@@ -182,7 +192,9 @@ export function descriptionFor(desk, description, assignee) {
   ];
   return [
     heading,
+    "**Status**  " + desk.phase,
     "**Next action**  " + desk.action,
+    ...(desk.flags.length ? ["**Queues**  " + desk.flags.join(" · ")] : []),
     "**Owner**  " + (desk.owner === "Support" ? assignee || "Support" : desk.owner),
     "**Engineering**  " + desk.stage,
     "**Customer**  " + desk.communication,
@@ -193,7 +205,7 @@ export function descriptionFor(desk, description, assignee) {
   ].join("\n\n");
 }
 
-export async function prepareBoard(linear, log) {
+export async function prepareBoard(linear, log, apply = false) {
   const data = await linear(`query SupportDesk {
     teams(filter:{key:{eq:"CGS"}}){nodes{id states{nodes{id name}} labels(first:100){nodes{id name}}}}
     customViews(first:100,filter:{team:{key:{eq:"CGS"}},shared:{eq:true}}){nodes{name}}
@@ -205,6 +217,10 @@ export async function prepareBoard(linear, log) {
   const errors = [];
   for (const [name, color] of Object.entries(phases)) {
     if (states.has(name)) continue;
+    if (!apply) {
+      errors.push(name);
+      continue;
+    }
     try {
       const r = await linear(
         "mutation DeskState($input:WorkflowStateCreateInput!){workflowStateCreate(input:$input){workflowState{id}}}",
@@ -217,6 +233,10 @@ export async function prepareBoard(linear, log) {
     }
   }
   for (const [name, color] of Object.entries(views)) {
+    if (!apply) {
+      if (!labels.has(name) || !data.customViews.nodes.some((v) => v.name === name)) errors.push(name);
+      continue;
+    }
     try {
       if (!labels.has(name)) {
         const r = await linear(
@@ -263,8 +283,8 @@ export async function reconcileDesk(db, linear, lookup, log = console.log) {
   const children = await db(
     "tasks?parent_id=in.(" + rows.map((r) => r.task_id) + ")&select=id,parent_id,kind,status,external_ref,links,updated_at",
   );
-  const checks = await db("support_sender_review?task_id=in.("+rows.map(r=>r.task_id)+")");
-  const policy = new Map(checks.map(c=>[c.task_id,c]));
+  const checks = await db("support_sender_review?task_id=in.(" + rows.map((r) => r.task_id) + ")");
+  const policy = new Map(checks.map((c) => [c.task_id, c]));
   const prs = new Map();
   for (const row of rows) {
     try {
@@ -317,10 +337,11 @@ export async function reconcileDesk(db, linear, lookup, log = console.log) {
         row.draft_question = draft?.awaits_reply;
         row.inbox_check = draft?.inbox_check;
       }
-      const desk = assessment({...row,...policy.get(row.task_id)}, tasks, issues, pulls);
+      const desk = assessment({ ...row, ...policy.get(row.task_id) }, tasks, issues, pulls);
       const fallback = desk.phase === "Needs decision" ? "Investigating" : "With engineering";
       const state = board.states.has(desk.phase) ? desk.phase : fallback;
       desk.setup_pending = board.errors;
+      desk.summary_version = 2;
       desk.assignee = issue.assignee?.name ?? null;
       const current = new Set(issue.labels.nodes.map((l) => l.id));
       const input = {};

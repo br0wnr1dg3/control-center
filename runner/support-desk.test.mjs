@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { assessment, descriptionFor, reconcileDesk } from "./support-desk.mjs";
+import { assessment, descriptionFor, reconcileDesk, prepareBoard } from "./support-desk.mjs";
 
 const row = {
   task_id: 1,
@@ -47,7 +47,7 @@ test("reconciliation preserves the request, avoids duplicate views and does not 
     relations: { nodes: [] },
     inverseRelations: { nodes: [] },
   };
-  const states = ["New", "Needs decision", "In development", "In testing"].map((name) => ({ name, id: name }));
+  const states = ["New"].map((name) => ({ name, id: name }));
   const labels = [],
     views = [];
   const db = async (path, opt) => {
@@ -66,6 +66,11 @@ test("reconciliation preserves the request, avoids duplicate views and does not 
         teams: { nodes: [{ id: "team", states: { nodes: states }, labels: { nodes: labels } }] },
         customViews: { nodes: views },
       };
+    if (q.includes("DeskState")) {
+      const state = { name: v.input.name, id: v.input.name };
+      states.push(state);
+      return { workflowStateCreate: { workflowState: state } };
+    }
     if (q.includes("DeskLabel")) {
       const label = { name: v.input.name, id: v.input.name };
       labels.push(label);
@@ -92,30 +97,36 @@ test("reconciliation preserves the request, avoids duplicate views and does not 
       () => {},
       (...args) => assert.fail(args.join(" ")),
     );
+  const before = await prepareBoard(linear, assert.fail);
+  assert.equal(before.errors.length, 7);
+  assert.equal(views.length, 0);
+  await prepareBoard(linear, assert.fail, true);
+  await prepareBoard(linear, assert.fail, true);
   await run();
   await run();
   assert.equal(writes, 1);
   assert.equal(views.length, 4);
+  assert.equal(states.length, 4);
   assert.equal(issue.state.name, "Needs decision");
   assert.equal(descriptionFor(r.desk, issue.description), issue.description);
   assert.match(issue.description, /Team note\n\n> original$/);
 });
 
-test("missing drafts are checked before assuming delivery",()=>{
-  const desk=read({drafted_at:"2026-12-14T23:00Z",inbox_check:"missing"});
-  assert.equal(desk.phase,"Needs decision");
-  assert.match(desk.action,/missing draft/);
+test("missing drafts are checked before assuming delivery", () => {
+  const desk = read({ drafted_at: "2026-12-14T23:00Z", inbox_check: "missing" });
+  assert.equal(desk.phase, "Needs decision");
+  assert.match(desk.action, /missing draft/);
   assert.ok(desk.flags.includes("Stuck"));
 });
 
 test("an old draft alone does not reopen an explicitly closed case", () => {
-  const desk = read({status:"done", desired:"Resolved", drafted_at:"2026-12-03"});
+  const desk = read({ status: "done", desired: "Resolved", drafted_at: "2026-12-03" });
   assert.equal(desk.phase, "Resolved");
   assert.deepEqual(desk.flags, []);
 });
 
 test("a prior draft for a removed sender is held even if a PR landed", () => {
-  const desk = read({blocked_draft:true,drafted_at:"2026-12-10"},[],[],[{state:"landed"}]);
-  assert.equal(desk.phase,"Needs decision");
-  assert.match(desk.action,/Hold draft/);
+  const desk = read({ blocked_draft: true, drafted_at: "2026-12-10" }, [], [], [{ state: "landed" }]);
+  assert.equal(desk.phase, "Needs decision");
+  assert.match(desk.action, /Hold draft/);
 });
