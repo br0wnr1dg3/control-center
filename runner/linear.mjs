@@ -1,3 +1,4 @@
+import { reconcileDesk } from "./support-desk.mjs";
 // Linear sync: issues delegated to Control Center become agent tasks, and what happens to those tasks goes
 // back to the issue as comments and status changes. A delegation only approves the work if it was made by
 // one of the team's approvers; anyone else's waits as new for the owner.
@@ -465,7 +466,7 @@ export async function syncSupportTickets(db, log = () => {}, retry = false) {
         await save(row, { identifier: issue.identifier, url: issue.url, state: row.desired });
         await taskNote(db, row.task_id, "note", `support ticket ${issue.identifier} opened in Linear (${row.desired})`);
         log(`linear: opened support ticket ${issue.identifier} for CC-${row.task_id}`);
-      } else if (row.state !== row.desired) {
+      } else if (row.team !== "CGS" && row.state !== row.desired) {
         await linear(ISSUE_UPDATE, { id: row.linear_id, input: { stateId } });
         await save(row, { state: row.desired });
         log(`linear: support ticket ${row.identifier} is ${row.desired}`);
@@ -626,6 +627,13 @@ export async function drainOutbox(db, owner, log = () => {}) {
 }
 
 // ---------- Called from the runner's tick ----------
+
+let nextDesk = 0;
+export async function syncDesk(db, lookup, log) {
+  if (Date.now() < nextDesk || !(await hasCredentials())) return;
+  nextDesk = Date.now() + 15 * 60000;
+  await reconcileDesk(db, linear, lookup, log);
+}
 
 let lastPoll = 0;
 let toldOff = false;

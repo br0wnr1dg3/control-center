@@ -612,3 +612,27 @@ test("mail waiting for a go-ahead has a page, linked from Slack, that starts it 
   assert.equal(await status(drop.task.id), "cancelled");
   assert.match(await (await page(tokens[drop.task.id])).text(), /needing no reply/);
 });
+
+test("CGS defers a safe approved bug, queues one update and posts an action digest", async () => {
+  ok(await db.from("support_inboxes").update({linear_team:"CGS"}).eq("inbox_id",INBOX));
+  const {task,msg} = await send({from:BOSS,subject:"CSV error"});
+  assert.match(task.description,/Never implement a change/);
+  const ticket = await tool("open_ticket",{id:task.id,title:"Repair CSV",description:"Fix upload"});
+  const early = await tool("draft_reply",{id:task.id,body:"A fix is in progress."});
+  assert.equal(early.isError,true);
+  assert.match(ticket.text,/update_scheduled.?.?\s*true/);
+  ok(await db.from("tasks").update({kind:"human",status:"ready"}).eq("id",task.id));
+  const params = {p_task:task.id,p_message:msg.message_id,p_note:"Check the PR",p_has_pr:false};
+  assert.equal(ok(await db.rpc("queue_support_update",params)),false);
+  const claim = () => db.rpc("queue_support_update",{...params,p_has_pr:true}).then(ok);
+  assert.deepEqual((await Promise.all([claim(),claim()])).sort(),[false,true]);
+  ok(await db.rpc("ensure_support_tickets"));
+  ok(await db.from("support_tickets").update({identifier:"CGS-333",url:"https://linear.app/test/issue/CGS-333",
+    desk:{phase:"Needs decision",flags:["Needs action"],action:"Verify on staging"}}).eq("task_id",task.id));
+  ok(await db.from("support_updates").delete().eq("team_id",team.id));
+  slack.length=0;
+  await fetch(BASE+"/__scheduled");
+  const digest = slack.find(s=>s.startsWith("*CGC Tech Support*"));
+  assert.match(digest,/CGS-333.*CSV error.*Verify on staging/);
+  assert.doesNotMatch(digest,/CC-\d+/);
+});

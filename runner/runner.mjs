@@ -16,7 +16,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { supportWork, syncLinear } from "./linear.mjs";
+import { supportWork, syncLinear, syncDesk } from "./linear.mjs";
 
 const run = promisify(execFile);
 
@@ -1416,17 +1416,24 @@ export async function writeDailyReports({ now = new Date(), repoPrs = ghRepoPrs,
 
 // Whether a PR's change is in its repo's default branch: merged there, or merged into a branch (staging,
 // say) that has since been promoted. The default branch is what production is deployed from.
-async function ghLanded(pr) {
+async function pullStatus(pr) {
   const json = async (args) => JSON.parse((await run("gh", args)).stdout);
   const [info, repo] = await Promise.all([
-    json(["pr", "view", pr.url, "--json", "state,baseRefName,mergeCommit"]),
+    json(["pr", "view", pr.url, "--json", "state,baseRefName,mergeCommit,updatedAt"]),
     json(["repo", "view", pr.repo, "--json", "defaultBranchRef"]),
   ]);
-  if (info.state !== "MERGED") return info.state === "CLOSED" ? "closed" : "open";
+  const result = state => ({ state, updated_at: info.updatedAt });
+  if (info.state !== "MERGED") return result(info.state === "CLOSED" ? "closed" : "open");
   const main = repo.defaultBranchRef?.name;
-  if (!main || info.baseRefName === main) return "landed";
+  if (!main) throw new Error("Unknown default branch");
+  if (info.baseRefName === main) return result("landed");
   const { status } = await json(["api", `repos/${pr.repo}/compare/${main}...${info.mergeCommit.oid}`]);
-  return status === "behind" || status === "identical" ? "landed" : "open";
+  return result(status === "behind" || status === "identical" ? "landed" : info.baseRefName === "staging" ? "staging" : "open");
+}
+
+async function ghLanded(pr) {
+  const {state} = await pullStatus(pr);
+  return state === "staging" ? "open" : state;
 }
 
 const FOLLOW_UP_NOTE = (why) =>
@@ -1450,17 +1457,19 @@ const finished = (state) => state === "completed" || state === "canceled";
 // done), the task goes back to an agent to draft that answer. Once per reply: if the agent finds the work
 // isn't live after all, a person takes it from the comment it leaves.
 export async function queueSupportFollowUps({ landed = ghLanded, issues = supportWork } = {}) {
-  const owed = await db("support_threads?owed=is.true&follow_up_queued_at=is.null&select=task_id,sent_draft,status,kind,linear_id,identifier");
+  const owed = await db("support_threads?owed=is.true&follow_up_queued_at=is.null&select=task_id,sent_draft,status,kind,linear_id,identifier,linear_team,awaits_reply");
   const queued = [];
   for (const thread of owed) {
+    if (thread.linear_team === "CGS" && thread.awaits_reply) continue;
     const waiting = thread.status === "done" || (thread.status === "ready" && thread.kind === "human");
     if (!waiting) continue; // an agent has it, or it was never approved
     try {
       const tasks = await db(`tasks?or=(id.eq.${thread.task_id},parent_id.eq.${thread.task_id})&status=neq.cancelled&select=id,status,kind,links,external_ref`);
       const children = tasks.filter((t) => t.id !== thread.task_id);
-      const refs = new Map(children.map((t) => [t.id, linearRef(t)]));
+      const refs = new Map(tasks.map((t) => [t.id, linearRef(t)]));
       // Linear is where people record that work is finished; without it the board's own statuses decide.
       const tracked = await Promise.resolve(issues(thread.identifier ? thread.linear_id : null, [...refs.values()].filter(Boolean))).catch((err) => (log(`support follow-up for CC-${thread.task_id}: Linear: ${err.message}`), null));
+      if (thread.linear_team === "CGS" && !tracked) continue;
       const stateOf = (t) => tracked?.find((i) => i.id === refs.get(t.id) || i.identifier === refs.get(t.id))?.state;
       if (children.some((t) => (stateOf(t) ? !finished(stateOf(t)) : t.status !== "done"))) continue; // still going
       if (tracked?.some((i) => !finished(i.state))) continue;
@@ -1500,9 +1509,32 @@ export async function queueSupportFollowUps({ landed = ghLanded, issues = suppor
   return queued;
 }
 
+let checkingDesk = false;
+async function checkDesk() {
+  if (checkingDesk) return;
+  checkingDesk = true;
+  try {
+    await syncDesk(db, pullStatus, log);
+  } finally { checkingDesk = false; }
+}
+
+export async function queueFirstUpdates() {
+  const due = await db("email_messages?update_due_at=not.is.null&task_id=not.is.null&select=task_id,message_id,update_due_at");
+  for (const m of due) {
+    const tasks = await db(`tasks?parent_id=eq.${m.task_id}&status=neq.cancelled&select=links`);
+    const hasPR = tasks.some(t => t.links?.some(l => PR_URL.test(l.url)));
+    if (!hasPR && Date.parse(m.update_due_at) > Date.now()) continue;
+    await db("rpc/queue_support_update", { method:"POST", body:{
+      p_task:m.task_id,p_message:m.message_id,p_has_pr:hasPR,
+      p_note:"Prepare the first customer update now. Review the child ticket and PR evidence. Do not start new work. Draft a factual update with follow_up=true if work remains. If queued, only acknowledge receipt. Only say testing is underway with test evidence, and only report resolution after verifying production. Hand back for review."
+    }});
+  }
+}
+
 export async function tick() {
   await queueDailyReviews().catch((err) => log("daily review:", err.message));
   await writeDailyReports().catch((err) => log("pr report:", err.message));
+  await queueFirstUpdates().catch(err => log("support updates:", err.message));
   await queueSupportFollowUps().catch((err) => log("support follow-ups:", err.message));
   const tasks = await agentTasks();
   // priority 0 means none, so sort urgent (1) .. low (4) first and none last.
@@ -1513,6 +1545,7 @@ export async function tick() {
   await cleanupWorktrees(workspaces).catch((err) => log("cleanup:", err.message));
   await syncRepos().catch((err) => log("repo sync:", err.message));
   await syncLinear(db, { owner: OWNER, log }).catch((err) => log("linear:", err.message));
+  void checkDesk().catch(err => log("support desk:", err.message));
   await dispatch(tasks, workspaces);
 }
 

@@ -423,6 +423,10 @@ export function buildServer(env: Env) {
       if (!task) return fail(`CC-${id} not found.`);
       if (ref?.source !== "email" || !ref.id || !ref.inbox_id || !ref.message_id) return fail(`CC-${id} didn't come from a support email, so there is nobody to reply to.`);
 
+      const { data: pending, error: lookupError } = await db.from("email_messages").select("update_due_at")
+        .eq("message_id", ref.message_id).eq("task_id", id).maybeSingle();
+      if (lookupError) return fail(lookupError.message);
+      if (pending?.update_due_at) return fail("An update is scheduled. Hand back to a person as ready without a draft. The runner will request the update.");
       const { data: live } = await db.from("email_drafts").select("agentmail_draft_id,in_reply_to").eq("task_id", id).eq("status", "draft").maybeSingle();
       // The draft people review is the one in the inbox, so without it there is nothing to hand over.
       let mailDraft: string;
@@ -582,7 +586,7 @@ export function buildServer(env: Env) {
     {
       description:
         "Open a Linear issue for a change to one of the team's apps, with a task for the work under the task the request came in on. " +
-        "For a support email that asks for a feature or a change; not for looking something up, and not for work you are doing yourself in this session. " +
+        "For a support email that needs a bug fix, feature or change; not for looking something up, and not for work you are doing yourself in this session. " +
         `The work starts by itself only if someone the support inbox lists as able to approve work asked for it on that email thread; otherwise it waits for ${o}'s go-ahead, which this asks for. ` +
         "The issue appears in Linear within a minute, and what the working agent does is reported there.",
       inputSchema: z.object({
@@ -622,13 +626,15 @@ export function buildServer(env: Env) {
       if (existing?.length) return ok({ task: `CC-${existing[0].id}`, status: existing[0].status, note: "This ticket was already opened." });
 
       // Approved only by a proven message, on this thread, from someone the inbox trusts with that.
-      const ref = parent.external_ref as { source?: string; inbox_id?: string } | null;
+      const ref = parent.external_ref as { source?: string; inbox_id?: string; message_id?: string } | null;
+      let scheduleUpdate = false;
       let approvedBy: string | null = null;
       if (start !== false && ref?.source === "email" && ref.inbox_id) {
         const [{ data: inbox }, { data: messages }] = await Promise.all([
-          db.from("support_inboxes").select("approvers").eq("inbox_id", ref.inbox_id).maybeSingle(),
+          db.from("support_inboxes").select("*").eq("inbox_id", ref.inbox_id).maybeSingle(),
           db.from("email_messages").select("from_address").eq("task_id", id).eq("trusted", true),
         ]);
+        scheduleUpdate = inbox?.linear_team === "CGS" && parent.labels?.includes("bug") && parent.priority !== 1;
         const approvers = ((inbox?.approvers ?? []) as string[]).map((a) => a.trim().toLowerCase());
         approvedBy = (messages ?? []).map((m) => m.from_address as string).find((a) => approvers.includes(a.toLowerCase())) ?? null;
       }
@@ -662,7 +668,14 @@ export function buildServer(env: Env) {
         const why = start === false ? "Only a ticket was asked for" : "Nobody who can approve work asked for it on the thread";
         await db.from("notifications").insert({ task_id: task.id, kind: "handoff", body: `A ticket is being opened in Linear for this change. ${why}, so the work starts once you approve it.` });
       }
+      let scheduled = false;
+      if (approvedBy && scheduleUpdate && ref?.message_id) {
+        const { data } = await db.from("email_messages").update({ update_due_at: new Date(Date.now() + 30 * 60000).toISOString() })
+          .eq("message_id", ref.message_id).eq("task_id", id).eq("trusted", true).select("message_id");
+        scheduled = Boolean(data?.length);
+      }
       return ok({
+        update_scheduled: scheduled,
         task: `CC-${task.id}`,
         linear: "the issue is opened within a minute",
         work: approvedBy ? "starts by itself in its own session once the issue is open" : `waits for ${o}'s go-ahead, which has been asked for`,

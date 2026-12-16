@@ -14,6 +14,10 @@ export type SlackEnv = Env & { SLACK_WEBHOOKS?: string; AGENTMAIL_CONSOLE_URL?: 
 
 type Claimed = {
   id: number;
+  support_id?: string;
+  support_url?: string;
+  support_team?: string;
+  child?: boolean;
   kind: "handoff" | "question" | "stalled";
   body: string;
   task_id: number;
@@ -49,6 +53,18 @@ const mrkdwn = (text: string) => escape(text).replace(/\*\*(.+?)\*\*/g, "*$1*").
 
 export function slackMessage(n: Claimed, env: Partial<Pick<SlackEnv, "AGENTMAIL_CONSOLE_URL" | "PUBLIC_URL">> = {}) {
   const draft = n.kind === "handoff" && n.draft_inbox && n.draft_thread;
+  if (n.support_team === "CGS") {
+    const label = n.support_url && n.support_id ? `<${n.support_url}|${escape(n.support_id)}>` : "CGC Support";
+    const action = n.body.startsWith("Support action · ") ? escape(n.body.slice(17)) :
+      n.kind === "stalled" ? "Check stalled work" : n.kind === "question" ? "Answer needed" :
+      n.status === "new" ? n.child ? "Review engineering approval" : "Decide whether to start" :
+      draft ? "Review customer reply" : "Review next step";
+    const lines = [`*${action}* · ${label}`, escape(n.title.slice(0, 110))];
+    if (n.kind === "question") lines.push(escape(n.body.slice(0, 240)));
+    if (draft) lines.push(`<${env.AGENTMAIL_CONSOLE_URL || AGENTMAIL_CONSOLE}/dashboard/inboxes/${encodeURIComponent(n.draft_inbox!)}?view=inbox&thread=${encodeURIComponent(n.draft_thread!)}|Review draft>`);
+    if (n.decide_token && env.PUBLIC_URL) lines.push(`<${env.PUBLIC_URL}/support/${n.decide_token}|Review request>`);
+    return { text: lines.join("\n"), unfurl_links: false };
+  }
   const what =
     n.kind === "question" ? "An agent needs your answer"
     : n.kind === "stalled" ? "A session stalled"
@@ -98,6 +114,8 @@ export async function announce(env: SlackEnv) {
   for (const n of (data ?? []) as Claimed[]) {
     const url = urls[(n.team_key ?? "").toLowerCase()] ?? urls["*"];
     if (!url) continue;
+    if (n.support_team === "CGS" && n.kind === "handoff" && n.status !== "new" &&
+        !n.draft_inbox && !n.body.startsWith("Support action · ")) continue;
     if (await postToSlack(url, slackMessage(n, env), `CC-${n.task_id} notification ${n.id}`)) sent++;
   }
   return sent;

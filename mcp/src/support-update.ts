@@ -13,6 +13,8 @@ export type UpdateEnv = SlackEnv & { SUPPORT_UPDATE_HOUR?: string; SUPPORT_UPDAT
 
 type Item = {
   task: number;
+  team?: string;
+  desk?: { phase: string; flags: string[]; action: string; stale: boolean; assignee: string | null };
   identifier: string | null;
   url: string | null;
   title: string;
@@ -65,6 +67,33 @@ export function updateMessage(u: Claimed, now: Date, since: Date, env: Pick<Upda
   // A thread nobody has started is either waiting for a go-ahead or queued for an agent, which isn't a decision.
   const group = (i: Item) => (i.status === "New" ? (i.held ? "New" : "Investigating") : i.status);
   const oldestDraft = (a: Item, b: Item) => Date.parse(a.drafted_at ?? "") - Date.parse(b.drafted_at ?? "");
+  if (u.items.every(i => i.team === "CGS")) {
+    const phase = (i: Item) => i.desk?.phase ?? group(i);
+    const open = u.items.filter(i => !["Resolved", "No action"].includes(phase(i)));
+    const drafts = open.filter(i => i.drafted_at).sort(oldestDraft);
+    const decisions = open.filter(i => !i.drafted_at && (i.held || i.desk?.flags.includes("Needs action") || (!i.desk && i.owed)))
+      .sort((a,b) => Number(b.desk?.flags.includes("Stuck") ?? false) - Number(a.desk?.flags.includes("Stuck") ?? false));
+    const label = (i: Item) => i.identifier ? name(i) : "New request";
+    const title = (i: Item) => escape(i.title.replace(/^(Bug|Question|Request|Support): /, "").slice(0, 70));
+    const lines = ["*CGC Tech Support* · " + open.length + " open"];
+    if (decisions.length) {
+      lines.push("*Needs attention (" + decisions.length + ")*");
+      for (const i of decisions.slice(0, 4)) {
+        const action = i.desk?.action ?? (i.held ? i.unverified ? "Verify sender" : "Decide whether to start" : "Check promised update");
+        lines.push(`• ${label(i)} ${title(i)} — ${escape(action)}`);
+      }
+      if (decisions.length > 4) lines.push(`+ ${decisions.length - 4} more in Linear`);
+    }
+    if (drafts.length) {
+      lines.push(`*${drafts.length} ${drafts.length === 1 ? "reply" : "replies"} to review* · oldest drafted ${ago(drafts[0].drafted_at!,now)}`);
+      for (const i of drafts.slice(0,3)) lines.push(`• ${label(i)} ${title(i)} · ${thread(i).replace("|Open in AgentMail>", i.desk?.stale || Date.parse(i.drafted_at!) < since.getTime() ? "|Recheck draft>" : "|Review draft>")}`);
+    }
+    const count = (...names: string[]) => open.filter(i => names.includes(phase(i))).length;
+    lines.push(`${count("With engineering","In development","In testing")} with engineering · ${count("Waiting on client")} waiting on customer · ${u.items.filter(i => phase(i) === "Resolved").length} resolved`);
+    const workspace = u.items.find(i=>i.url)?.url?.match(/^https:\/\/linear\.app\/[\w-]+/)?.[0];
+    if (workspace) lines.push(`<${workspace}/team/CGS/all|Open support board>`);
+    return { text: lines.join("\n"), unfurl_links: false };
+  }
   const sections: [Item["status"], string, (i: Item) => string][] = [
     [
       "Reply ready",

@@ -45,6 +45,8 @@ type Inbox = {
   project: string | null;
   allowed_domains: string[];
   allowed_senders: string[];
+  named_senders_only: boolean;
+  linear_team: string | null;
   auto_start: boolean;
 };
 
@@ -80,21 +82,29 @@ export async function handleSupportEmail(env: EmailEnv, eventId: string, message
   return new Response("OK");
 }
 
+function namedSender(inbox: Inbox, address: string) {
+  return address.includes("@") && inbox.allowed_senders.some((entry) => entry.trim().toLowerCase() === address);
+}
+
 /** Allowed by address or domain, and authenticated as that domain (DMARC, or DKIM signed by it). */
 function trusted(inbox: Inbox, message: ReceivedMessage) {
   const address = senderAddress(message.from);
   const domain = address.split("@")[1] ?? "";
   const lower = (list: string[]) => list.map((v) => v.trim().toLowerCase());
-  if (!lower(inbox.allowed_senders).includes(address) && !lower(inbox.allowed_domains).includes(domain)) return false;
+  // Reject ambiguous From fields instead of taking the first bracketed address.
+  if (inbox.named_senders_only && !/^(?:[^<>]*<[^<>]+>\s*|[^<>]+)$/.test(message.from)) return false;
+  if (!namedSender(inbox, address) && (inbox.named_senders_only || !lower(inbox.allowed_domains).includes(domain))) return false;
   const auth = message.authentication_results ?? {};
   return auth.dmarc === "pass" || (auth.dkim === "pass" && auth.dkim_domain?.toLowerCase() === domain);
 }
 
 async function processSupportEmail(env: EmailEnv, db: SupabaseClient, inbox: Inbox, received: ReceivedMessage) {
-  const message = await fullMessage(env, received);
+  const isTrusted = trusted(inbox, received);
+  // Log only, even when the sender has joined an existing support thread.
+  const blocked = inbox.named_senders_only && !isTrusted;
+  const message = blocked ? received : await fullMessage(env, received);
   const address = senderAddress(message.from);
   const name = senderName(message.from);
-  const isTrusted = trusted(inbox, message);
   const threadId = message.thread_id ?? message.message_id;
   const subject = cleanSubject(message.subject);
   // extracted_text is the new part of a reply, without the quoted history.
@@ -110,12 +120,14 @@ async function processSupportEmail(env: EmailEnv, db: SupabaseClient, inbox: Inb
     from_name: name,
     subject,
     trusted: isTrusted,
+    ...(blocked ? { classification: { blocked: true } } : {}),
     received_at: message.timestamp,
   });
   if (seen) {
     if (seen.code !== "23505") throw new Error(`recording message: ${seen.message}`);
     return;
   }
+  if (blocked) return;
   const record = (fields: Record<string, unknown>) => db.from("email_messages").update(fields).eq("message_id", message.message_id);
 
   const existing = await threadTask(db, inbox, threadId);
@@ -279,6 +291,13 @@ Keep it brief: these are busy people reading between other things, and the full 
 - When the answer is that the app doesn't do what they asked about, say so and stop there: no workarounds, and no telling them what to ask their own clients or colleagues to do instead. End with the question "Is that something we should support? If so, we can add a ticket."
 - The draft goes to everyone on the thread, so write it for all of them.`;
 
+const DESK_BUG = `**Bug report.** Investigate read-only. Reproduce the problem if possible and record the evidence, uncertainty and next step with \`add_comment\`. Never implement a change in the support session.
+- If no change is needed, answer the question or ask for missing information.
+- If a fix is needed, check for an existing engineering issue first. Reuse it by linking it to this task. Otherwise call \`open_ticket\` BEFORE drafting. Describe the symptoms, cause, safe reproduction and acceptance checks without client data. Set start=false for uncertain causes, migrations, sign-in, billing or client data. Ask for review if blocked.
+- If open_ticket returns update_scheduled=true, hand back with update_task(kind="human", status="ready", log="Waiting for engineering before drafting"). Stop without drafting. When Control Center requests the update, do not open another ticket.
+- Otherwise draft a factual acknowledgement or question now. Do not imply work started just because it was queued. A PR supports "prepared a fix", staging supports "ready for testing", actual tests support "in testing". Only report resolution after checking production. Set follow_up=true for pending fixes.
+${REPLY_RULES}`;
+
 const PLAYBOOK: Record<Exclude<Category, "no_action">, string> = {
   bug: `**Bug report.** Do these in order:
 1. Triage: work out which app it is, then reproduce it or find the cause in the code, logs and data. Read only: change nothing in production.
@@ -297,14 +316,14 @@ const AFTER = `When the draft is saved, hand the task back so a person reviews i
 
 function description(o: {
   address: string; name: string | null; subject: string; body: string;
-  classification: Classification | null; plan: Plan; note: string; received: string; messageId: string;
+  classification: Classification | null; plan: Plan; note: string; desk: boolean; received: string; messageId: string;
 }) {
   const who = o.name ? `${o.name} <${o.address}>` : o.address;
   const c = o.classification;
   const judged = c
     ? `Jev: ${Object.entries(c.probabilities).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k} ${Math.round(v * 100)}%`).join(", ")}; urgent ${Math.round(c.urgent * 100)}%.`
     : o.note;
-  const playbook = o.plan.category && o.plan.category !== "no_action" ? PLAYBOOK[o.plan.category] : PLAYBOOK.other;
+  const playbook = o.desk && o.plan.category === "bug" ? DESK_BUG : o.plan.category && o.plan.category !== "no_action" ? PLAYBOOK[o.plan.category] : PLAYBOOK.other;
   const head = o.plan.status === "done"
     ? `Support email from ${who}. Filed without an agent: ${o.plan.why}. If it does need an answer, comment "@agent" here.`
     : `Support email from ${who}. ${o.plan.status === "new" ? `Waiting for a person to approve it: ${o.plan.why}.` : ""}\n\n${playbook}\n\n${AFTER}${
@@ -337,7 +356,7 @@ async function createTask(
     .from("tasks")
     .insert({
       title: `${o.plan.category ? TITLE[o.plan.category] : "Support"}: ${o.subject}`.slice(0, 500),
-      description: description({ ...o, received: message.timestamp, messageId: message.message_id }),
+      description: description({ ...o, desk: inbox.linear_team === "CGS", received: message.timestamp, messageId: message.message_id }),
       kind: o.plan.kind,
       status: "new",
       priority: c && c.urgent >= URGENT_MIN ? 1 : 0,
@@ -355,6 +374,9 @@ async function createTask(
   if (error) throw new Error(`creating task: ${error.message}`);
   await db.from("task_events").insert({ task_id: data.id, kind: "note", body: `support email from ${o.address}: ${o.plan.why}`, actor: "email" });
   // Nothing happens to it until a person approves it, so the inbox (and Slack, from there) says so.
+  if (inbox.linear_team === "CGS" && o.plan.status === "ready" && o.plan.labels.includes("urgent")) {
+    await db.from("notifications").insert({ task_id: data.id, kind: "handoff", body: "Support action · Urgent request received" });
+  }
   if (o.plan.status === "new") {
     await db.from("support_decisions").insert({ task_id: data.id }); // its page, which the announcement links
     await db.from("notifications").insert({ task_id: data.id, kind: "handoff", body: `Support email from ${o.name ?? o.address} is waiting for your go-ahead: ${o.plan.why}.` });
@@ -387,6 +409,7 @@ async function followUp(
 
   // The next draft answers this message. A stranger joining the thread doesn't move it.
   if (!o.isTrusted) return;
+  await db.from("email_messages").update({update_due_at:null}).eq("task_id",task.id).not("update_due_at","is",null);
   const patch: Record<string, unknown> = { external_ref: { ...task.external_ref, message_id: message.message_id } };
   // A live session (working, or waiting on the owner) gets the comment typed in by the runner. A task
   // the agent finished or handed back for review is woken. One a person cancelled, or that is still
@@ -416,6 +439,8 @@ export async function handleSupportSent(env: EmailEnv, send: { inbox_id: string;
     .maybeSingle<ThreadTask & { labels: string[] | null }>();
   if (!task) return new Response("Ignored");
 
+  const { data: noted } = await db.from("task_events").select("id").eq("task_id", task.id).eq("actor", "email").eq("body", `reply sent from the inbox (${send.message_id})`).limit(1);
+  if (noted?.length) return new Response("Duplicate");
   // The event is retried, and the unique index on live drafts makes the second update a no-op.
   const { data: sent } = await db
     .from("email_drafts")
@@ -423,8 +448,6 @@ export async function handleSupportSent(env: EmailEnv, send: { inbox_id: string;
     .eq("task_id", task.id)
     .eq("status", "draft")
     .select("id,in_reply_to,follow_up");
-  const { data: noted } = await db.from("task_events").select("id").eq("task_id", task.id).eq("actor", "email").eq("body", `reply sent from the inbox (${send.message_id})`).limit(1);
-  if (noted?.length) return new Response("Duplicate");
   await db.from("task_events").insert({ task_id: task.id, kind: "note", body: `reply sent from the inbox (${send.message_id})`, actor: "email" });
 
   const answered = sent?.[0]?.in_reply_to ?? (task.external_ref.message_id as string | undefined);
@@ -467,6 +490,17 @@ export async function saveMailDraft(
   env: EmailEnv,
   o: { inboxId: string; inReplyTo: string; body: string; previous: { id: string; inReplyTo: string } | null },
 ): Promise<{ id: string; to: string[]; cc: string[] }> {
+  // Previously held tasks and queued follow-ups can outlive a change to the list.
+  const db = database(env);
+  const { data: inbox, error } = await db.from("support_inboxes").select("*").eq("inbox_id", o.inboxId).single<Inbox>();
+  if (error || !inbox) throw new Error("Could not verify the inbox sender policy.");
+  if (inbox.named_senders_only) {
+    const { data: source, error: missing } = await db.from("email_messages").select("from_address,trusted")
+      .eq("inbox_id", o.inboxId).eq("message_id", o.inReplyTo).single();
+    if (missing || !source?.trusted || !namedSender(inbox, source.from_address.toLowerCase())) {
+      throw new Error("This sender is not verified and on the current list for this inbox.");
+    }
+  }
   const recipients = await replyAll(env, o.inboxId, o.inReplyTo);
   const saved = (id: string) => ({ id, to: recipients.to ?? [], cc: recipients.cc ?? [] });
   const drafts = `${agentMail(env)}/inboxes/${encodeURIComponent(o.inboxId)}/drafts`;
