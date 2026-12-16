@@ -2,7 +2,7 @@
 // (recurring_tasks.may_send_email, set only from the app) sends from that template's AgentMail inbox to
 // addresses on its list, once. Everything else stays drafts-only. bin/cc-send-email is the command line.
 //
-// The key that can send (CC_AGENTMAIL_SEND_KEY, or the Keychain item "agentmail send key", account
+// The key that can send (CC_AGENTMAIL_SEND_KEY, or the Keychain item "control-center agentmail send key", account
 // control-center) lives only on the runner machine; the Worker's AgentMail keys can't send.
 
 import { execFileSync } from "node:child_process";
@@ -38,7 +38,7 @@ export function settings(env = process.env) {
   return {
     supabaseUrl: env.CC_SUPABASE_URL ?? "https://lkjjphjscavzibalgqhh.supabase.co",
     serviceKey: env.CC_SERVICE_KEY ?? keychain("control-center service key"),
-    sendKey: env.CC_AGENTMAIL_SEND_KEY ?? keychain("agentmail send key"),
+    sendKey: env.CC_AGENTMAIL_SEND_KEY ?? keychain("control-center agentmail send key"),
     agentMailUrl: env.CC_AGENTMAIL_API_URL ?? AGENTMAIL_API,
   };
 }
@@ -112,7 +112,7 @@ export async function sendEmail(message, config = settings()) {
   const permit = await sendPermit(db, message.taskId);
   const recipients = checkMessage(permit, message);
   if (!config.sendKey) {
-    throw new Refused("No AgentMail send key on this machine (CC_AGENTMAIL_SEND_KEY or the Keychain's \"agentmail send key\", account control-center). Only the runner machine has one.");
+    throw new Refused("No AgentMail send key on this machine (CC_AGENTMAIL_SEND_KEY or the Keychain's \"control-center agentmail send key\", account control-center). Only the runner machine has one.");
   }
   const body = {
     to: recipients,
