@@ -189,6 +189,18 @@ await call("mark_inbox_read", { task_id: t.id });
 await call("plan_today", { ids: [human.id], replace: BASE.includes("localhost") });
 console.log("✓ mark_inbox_read, plan_today");
 
+// Recurring tasks. Only locally: there's no tool to delete one, and a live one would make tasks every week.
+if (BASE.includes("localhost")) {
+  const rec = await call("add_recurring_task", { title: "Smoke weekly {{week_start}}", kind: "human", team: "smoke-co", weekday: "friday", time: "07:30", source: "smoke" });
+  assert(rec.key === `R-${rec.id}` && rec.weekday === "friday" && rec.at_time === "07:30" && rec.active && !rec.may_send_email, "add_recurring_task");
+  assert((await call("list_recurring_tasks", { team: "smoke-co" })).some((r) => r.id === rec.id), "list_recurring_tasks");
+  assert(!(await call("pause_recurring_task", { id: rec.id })).active, "pause_recurring_task");
+  assert((await call("resume_recurring_task", { id: rec.id })).active, "resume_recurring_task");
+  assert((await call("update_recurring_task", { id: rec.id, time: "08:00" })).at_time === "08:00", "update_recurring_task");
+  await call("pause_recurring_task", { id: rec.id });
+  console.log("✓ recurring tasks: add, list, pause, resume, update");
+}
+
 // Stage dependencies. Human stages, so a run against production can't start a real agent session.
 const stage = (title, extra = {}) => call("add_task", { title, kind: "human", source: "smoke", ...extra });
 const statusOf = async (id) => (await call("get_task", { id })).status;

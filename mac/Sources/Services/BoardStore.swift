@@ -21,6 +21,7 @@ final class BoardStore {
     private(set) var projectSpecs: [ProjectSpec] = []
     private(set) var localRepos: [LocalRepo] = []
     private(set) var webhooks: [Webhook] = []
+    private(set) var recurring: [RecurringTask] = []
     private(set) var inbox: [InboxItem] = [] { didSet { updateDockBadge() } }
     private(set) var lastError: String?
     private(set) var lastRefresh: Date?
@@ -457,6 +458,41 @@ final class BoardStore {
     func setWebhookActive(_ hook: Webhook, _ active: Bool) { changeWebhook(hook) { try await $0.setWebhookActive(hook.id, active) } }
     func testWebhook(_ hook: Webhook) { changeWebhook(hook) { try await $0.testWebhook(hook.id) } }
     func deleteWebhook(_ hook: Webhook) { changeWebhook(hook) { try await $0.deleteWebhook(hook.id) } }
+
+    // MARK: Recurring tasks
+
+    /// Like webhooks, only the team settings page shows these.
+    func loadRecurring(team: Int) async {
+        do {
+            recurring = try await client().fetchRecurring(team: team)
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    func setRecurringActive(_ item: RecurringTask, _ active: Bool) {
+        Task {
+            do { try await client().updateRecurring(item.id, ["active": active]) } catch { lastError = error.localizedDescription }
+            await loadRecurring(team: item.teamId ?? 0)
+        }
+    }
+
+    func deleteRecurring(_ item: RecurringTask) {
+        Task {
+            do { try await client().deleteRecurring(item.id) } catch { lastError = error.localizedDescription }
+            await loadRecurring(team: item.teamId ?? 0)
+        }
+    }
+
+    /// Throws so the form can show why (the database checks the inbox and list).
+    func saveRecurringEmail(_ item: RecurringTask, allowed: Bool, from: String, to: [String]) async throws {
+        try await client().updateRecurring(item.id, [
+            "may_send_email": allowed,
+            "email_from": from.isEmpty ? NSNull() : from,
+            "email_to": to,
+        ] as [String: Any])
+        await loadRecurring(team: item.teamId ?? 0)
+    }
 
     func addProject(_ name: String, teamId: Int) {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)

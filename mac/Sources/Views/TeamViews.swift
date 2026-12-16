@@ -172,6 +172,10 @@ struct TeamSettingsView: View {
                     }
                 }
                 projectsSection
+                group("Recurring tasks",
+                      note: "Tasks made again every week, ready and scheduled for their day. Add them with add_recurring_task from any Claude. Only you can let one send email, here: it sends from one inbox to the addresses listed, once per task.") {
+                    RecurringSection(team: team)
+                }
                 group("Webhooks",
                       note: "Tell other apps when tasks, reviews and approvals change. Each webhook has its own signing secret and can follow the whole team or one project. A failed delivery is retried for about two hours, then the webhook pauses and tells you in the inbox.") {
                     WebhooksSection(team: team, projects: projects)

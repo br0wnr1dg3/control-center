@@ -1,6 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/server";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { z } from "zod";
+import { WEEKDAYS } from "./recurring";
 import { reviewListUrl } from "./review-list";
 import type { EmailEnv } from "./email";
 import { labelMessage, saveMailDraft } from "./support";
@@ -107,6 +108,7 @@ Writing a task
 - Split work longer than a session into sub-tasks (parent_id) under one parent that holds the shared brief.
 - For stages that must run in order, pass blocked_by. It delays a task, it doesn't approve it: a ready task waits until its blockers finish, then an agent task starts by itself, while a new task still needs ${o}'s go-ahead. If a blocker is cancelled the task moves to needs_you for ${o} to decide.
 - Dates: scheduled_on = the day to do it (puts it on the calendar; agent tasks wait for it). due = a real deadline only. Use YYYY-MM-DD in ${o}'s timezone. today=true pins to today's list.
+- Work that repeats every week: add_recurring_task (R-<id>), not a task per week. Each occurrence becomes a ready task scheduled for its day.
 - Status: new by default. Set ready=true only when ${o} says to go ahead: ready agent tasks are executed by the runner without further review.
 - Priority only when stated or obvious (1 urgent ... 4 low). Labels are lowercase tags for cross-cutting themes (linkedin, research), not a substitute for project.
 - Always pass source: 'cli', 'slack', 'web:<account>' or 'app'.
@@ -866,6 +868,143 @@ export function buildServer(env: Env) {
         : await db.from("projects").insert({ name, ...patch }).select().single();
       return result.error ? fail(result.error.message) : ok(result.data);
     },
+  );
+
+  // ---------- Recurring tasks ----------
+
+  const recurringId = z.preprocess(
+    (v) => (typeof v === "string" ? Number(v.replace(/^r-/i, "")) : v),
+    z.number().int().positive(),
+  );
+  const weekday = z.enum(WEEKDAYS);
+  const clock = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, "HH:MM, 24-hour");
+  const showRecurring = (r: { id: number; weekday: number }) => ({
+    key: `R-${r.id}`,
+    ...r,
+    weekday: WEEKDAYS[r.weekday - 1],
+  });
+  const readRecurring = async (id: number) => {
+    const { data, error } = await db.from("recurring_overview").select("*").eq("id", id).maybeSingle();
+    if (error) return fail(error.message);
+    return data ? ok(showRecurring(data)) : fail(`No recurring task R-${id}.`);
+  };
+  const recurringFields = {
+    title: z
+      .string()
+      .min(1)
+      .max(500)
+      .describe("Title of each task it makes. {{week_start}} (that week's Monday) and {{date}} (the day it runs) become YYYY-MM-DD"),
+    description: z.string().optional().describe("Markdown, as for add_task; {{week_start}} and {{date}} are filled in the same way"),
+    kind: kind.optional().describe("Default agent"),
+    priority: priority.optional(),
+    team: teamRef.optional().describe("Team key or name; inherited from the project when omitted"),
+    project: z.string().optional(),
+    repo: z.string().optional().describe("For code work: a local_repos name from get_team"),
+    labels: z.array(z.string()).optional(),
+    weekday: weekday.describe("The day of the week it runs"),
+    time: clock.describe("Local time it runs, HH:MM (24-hour)"),
+    time_zone: z.string().optional().describe(`IANA time zone of time; default ${timeZone}`),
+  };
+  const recurringRow = async (fields: Record<string, unknown>) => {
+    const { team, weekday: day, time, ...rest } = fields as {
+      team?: string;
+      weekday?: (typeof WEEKDAYS)[number];
+      time?: string;
+    } & Record<string, unknown>;
+    const row: Record<string, unknown> = Object.fromEntries(Object.entries(rest).filter(([, v]) => v !== undefined));
+    if (team) row.team_id = await resolveTeam(db, team);
+    if (day) row.weekday = WEEKDAYS.indexOf(day) + 1;
+    if (time) row.at_time = time;
+    return row;
+  };
+
+  server.registerTool(
+    "add_recurring_task",
+    {
+      description:
+        "Make a recurring task: every week, on the weekday at the time given, a normal task is made from it, ready and scheduled " +
+        "for that day (agent tasks then start by themselves). Only occurrences after now are made. Only " +
+        `${o} can let one send email, in the app; this tool can't.`,
+      inputSchema: z.object({ ...recurringFields, source: z.string().optional() }),
+    },
+    async ({ kind: k, time_zone, ...fields }) => {
+      let row: Record<string, unknown>;
+      try {
+        row = await recurringRow({ ...fields, kind: k ?? "agent", time_zone: time_zone ?? timeZone });
+      } catch (e) {
+        return fail((e as Error).message);
+      }
+      const { data, error } = await db.from("recurring_tasks").insert(row).select("id").single();
+      if (error) return fail(error.code === "22023" ? `Unknown time zone "${time_zone}".` : error.message);
+      return readRecurring(data.id);
+    },
+  );
+
+  server.registerTool(
+    "update_recurring_task",
+    {
+      description:
+        "Change a recurring task (R-<id>). Tasks it already made keep what they had. One that may send email can only be paused or resumed here; " +
+        `${o} changes the rest in the app.`,
+      inputSchema: z.object({ id: recurringId, ...recurringFields, weekday: weekday.optional(), time: clock.optional(), title: recurringFields.title.optional() }),
+    },
+    async ({ id, ...fields }) => {
+      let row: Record<string, unknown>;
+      try {
+        row = await recurringRow(fields);
+      } catch (e) {
+        return fail((e as Error).message);
+      }
+      if (!Object.keys(row).length) return readRecurring(id);
+      const { data, error } = await db.from("recurring_tasks").update(row).eq("id", id).select("id");
+      if (error) return fail(error.code === "22023" ? `Unknown time zone "${fields.time_zone}".` : error.message);
+      return data.length ? readRecurring(id) : fail(`No recurring task R-${id}.`);
+    },
+  );
+
+  server.registerTool(
+    "list_recurring_tasks",
+    {
+      description: "List recurring tasks: schedule, whether each is paused, when it next runs, the task it last made and whether it may send email.",
+      inputSchema: z.object({ team: teamRef.optional(), include_paused: z.boolean().default(true) }),
+    },
+    async ({ team, include_paused }) => {
+      let query = db.from("recurring_overview").select("*").order("id");
+      if (!include_paused) query = query.eq("active", true);
+      if (team) {
+        try {
+          query = query.eq("team_id", await resolveTeam(db, team));
+        } catch (e) {
+          return fail((e as Error).message);
+        }
+      }
+      const { data, error } = await query;
+      return error ? fail(error.message) : ok((data ?? []).map(showRecurring));
+    },
+  );
+
+  const setRecurringActive = async (id: number, active: boolean) => {
+    const { data, error } = await db.from("recurring_tasks").update({ active }).eq("id", id).select("id");
+    if (error) return fail(error.message);
+    return data.length ? readRecurring(id) : fail(`No recurring task R-${id}.`);
+  };
+
+  server.registerTool(
+    "pause_recurring_task",
+    {
+      description: "Pause a recurring task: it makes no tasks until resumed. Tasks it already made are left alone.",
+      inputSchema: z.object({ id: recurringId }),
+    },
+    async ({ id }) => setRecurringActive(id, false),
+  );
+
+  server.registerTool(
+    "resume_recurring_task",
+    {
+      description: "Resume a paused recurring task from its next occurrence; ones missed while it was paused aren't made.",
+      inputSchema: z.object({ id: recurringId }),
+    },
+    async ({ id }) => setRecurringActive(id, true),
   );
 
   // ---------- Outbound webhooks ----------

@@ -45,6 +45,29 @@ Other statuses are left alone: a started task keeps going even if a blocker is a
 
 So to chain stages that run themselves, approve them all up front: `add_task(ready=true, blocked_by=[...])`.
 
+## Recurring tasks
+
+A recurring task (`recurring_tasks`, `R-<id>`) is a stored task (title, description, team, project, repo, kind, labels, priority) with a weekly schedule: an ISO weekday, a local time and a time zone (`America/Los_Angeles` by default, the Worker's `TIMEZONE`). Every minute the Worker's cron calls `spawn_recurring_tasks()`, which makes a normal task for each template whose latest occurrence has come round: status `ready`, `scheduled_on` that day, `source = 'recurring'`, so an agent task starts by itself like any other. `{{week_start}}` (that week's Monday) and `{{date}}` (the day it runs) in the title and description become `YYYY-MM-DD`.
+
+- **Once per occurrence.** The occurrence is claimed on the template row before its task is made, and `tasks (recurring_task_id, occurrence)` is unique, so a cron that fires twice, or two at once, makes one task. A run that comes late still makes the latest occurrence (for its own day, not the late one); one more than a week late skips the one before. A task deleted by hand isn't made again.
+- **New, paused and resumed.** Occurrences before a template was made, or before it was last resumed (`active_since`), aren't made: a new template starts with its next occurrence, and a paused one doesn't catch up.
+- **Tools and app:** `add_recurring_task`, `update_recurring_task`, `list_recurring_tasks`, `pause_recurring_task`, `resume_recurring_task`; the app lists a team's under **Recurring tasks** in its settings, with pause, resume, delete and the email settings below. Only `spawn_recurring_tasks` can link a task to a template (`recurring_task_id`, `occurrence`).
+
+### The email exception: `cc-send-email`
+
+Everywhere else, nothing an agent can call sends email. One exception: a recurring task the owner has let send email (`may_send_email`, with `email_from`, an AgentMail inbox, and `email_to`, the addresses it may send to). Its tasks may each send **one** email, from that inbox, to addresses on that list, with the runner's `cc-send-email`:
+
+```bash
+cc-send-email [<task id>] --subject "Weekly deck" --text-file body.txt [--html-file body.html] [--attach deck.pdf]... [--to a@x.com,b@y.com]
+```
+
+It refuses (exit 3, with the reason) a task no recurring task made, one whose template doesn't allow email (now, not when the task was made), a done or cancelled task, any other `--from`, any address not on the list, and a second send. The task defaults to `$CC_TASK_ID`, `--to` to the whole list. Each send is recorded in `email_sends` (claimed before sending, so two at once send one; a failed send gives the claim back) and logged on the task with its sender, recipients, subject and AgentMail message id. The session's prompt says the task may send, and from and to where.
+
+- **Only the owner sets it.** The email fields can only be set or changed from the app (requests marked `x-cc-client: app`) or SQL run directly; the database refuses them from the MCP tools, the runner, anything else holding the service key, support email and inbound events. While a template may send, the same goes for what it asks an agent to do (title, description, schedule…); anyone can still pause or resume it. Like the other checks on who's calling with the service key, this is a boundary of code, not of credentials.
+- **The send key** is a separate AgentMail API key, with `message_send` on the sending inbox and nothing more if AgentMail allows that scope. It lives only on the runner machine: the Keychain item `control-center agentmail send key` (account `control-center`), or `CC_AGENTMAIL_SEND_KEY` in the environment. The Worker never gets it, and the support inboxes' key keeps no send permission. To install it: `security add-generic-password -a control-center -s "control-center agentmail send key" -w` (it prompts for the key). `cc-send-email` also reads the service key from the Keychain (`control-center service key`), and `CC_SUPABASE_URL` / `CC_AGENTMAIL_API_URL` override where it sends.
+- **The only caller.** `runner/send-email.mjs` is the only code that calls an AgentMail endpoint that sends (`/messages/send`, `/reply`, `/reply-all`, `/forward`, `/drafts/<id>/send`), with one older exception: the capture inbox's confirmation to the owner of what their forward became (`reply()` in `mcp/src/email.ts`). No MCP tool, `draft_reply`, support-inbox flow, inbound event or Worker route reaches it. `node --test runner/send-guard.test.mjs` (no database) reads the source and fails on any other caller, on anything but `send-email.mjs` reading the send key, and if `sendEmail` stops checking the flag, sender and recipients before it sends.
+- Tests: `CC_SUPABASE_URL=http://127.0.0.1:57721 CC_SERVICE_KEY=<demo key> node --test runner/send-email.test.mjs` (local database, fake AgentMail) and `mcp/test/recurring.test.mjs` (with `wrangler dev --test-scheduled`).
+
 ## MCP tools
 
 | Tool | Purpose |
@@ -64,6 +87,7 @@ So to chain stages that run themselves, approve them all up front: `add_task(rea
 | `list_inbox` / `mark_inbox_read` | Notifications: questions, comments, hand-offs, finished work |
 | `list_teams` / `get_team` | Teams and projects; a team's briefing, repos and project specs |
 | `save_team` / `save_project` | Create or update a team (by key) or project (by name) |
+| `add_recurring_task` / `update_recurring_task` / `list_recurring_tasks` / `pause_recurring_task` / `resume_recurring_task` | Weekly recurring tasks (see above); none of them can let one send email |
 | `add_webhook` / `list_webhooks` / `test_webhook` / `pause_webhook` / `resume_webhook` / `delete_webhook` | Outbound webhooks for a team or project (see below) |
 
 ## Local dev
@@ -400,7 +424,7 @@ runner/install.sh uninstall
 
 New machine: `node runner/clone-repos.mjs` clones every repo on the board into the same folders (the runner's published inventory, minus hidden ones), so agents find the same paths everywhere. `CC_MAX_CONCURRENT=<n>` on `install.sh` sets how many agents run at once. Sessions waiting on the owner (`needs_you`) or on a review (above) aren't counted.
 
-Requires: cmux, `claude` signed in to the control-center MCP (`/mcp`), service key in Keychain (`control-center service key`). Env overrides: `CC_MAX_CONCURRENT`, `CC_MAX_WAITING`, `CC_REVIEW_IDLE_MINUTES`, `CC_POLL_SECONDS`, `CC_CLOSE_AFTER_MINUTES`, `CC_STALL_MINUTES`, `CC_STALL_NUDGES`, `CC_STALL_REPLY_MINUTES`, `CC_CLEANUP_MINUTES`, `CC_ORPHAN_DAYS`, `CC_REPO_SYNC_MINUTES`, `CC_UPDATE_MINUTES`, `CC_LINEAR_MINUTES`, `CC_PR_REVIEW_HOUR`, `CC_PR_REVIEW_DAYS`, `CC_PR_REPORT_WAIT_HOURS`. Needs `git` and `gh` (signed in) for worktree cleanup.
+Requires: cmux, `claude` signed in to the control-center MCP (`/mcp`), service key in Keychain (`control-center service key`); for recurring tasks that send email, the AgentMail send key (`control-center agentmail send key`, see [Recurring tasks](#recurring-tasks)). Env overrides: `CC_MAX_CONCURRENT`, `CC_MAX_WAITING`, `CC_REVIEW_IDLE_MINUTES`, `CC_POLL_SECONDS`, `CC_CLOSE_AFTER_MINUTES`, `CC_STALL_MINUTES`, `CC_STALL_NUDGES`, `CC_STALL_REPLY_MINUTES`, `CC_CLEANUP_MINUTES`, `CC_ORPHAN_DAYS`, `CC_REPO_SYNC_MINUTES`, `CC_UPDATE_MINUTES`, `CC_LINEAR_MINUTES`, `CC_PR_REVIEW_HOUR`, `CC_PR_REVIEW_DAYS`, `CC_PR_REPORT_WAIT_HOURS`. Needs `git` and `gh` (signed in) for worktree cleanup.
 
 ## Mac app (`mac/`)
 
@@ -408,6 +432,7 @@ Menu bar app "Control Center Board" (SwiftPM, no Xcode project). Reads the board
 
 - Popover: quick add, **Needs you** (answer inline → runner delivers it), Today (tick off human tasks), Agents, Done today, Inbox
 - Board window: Inbox / Ready / Running / Needs you / Done; right-click any task for actions
+- Team settings: briefing, repos, projects, Linear, **recurring tasks** (pause, resume, delete; the only place a recurring task can be allowed to send email) and webhooks
 - **⌃⌥Space** floating quick add · notifications when an agent needs you or hands you a task · "Open" jumps to the task's cmux workspace
 - URLs: `controlcenter://board`, `controlcenter://quick-add`, `controlcenter://add?title=…&kind=agent&today=1&ready=1`
 
