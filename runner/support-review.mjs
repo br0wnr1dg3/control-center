@@ -45,7 +45,7 @@ export async function changedSupport(db, linear) {
   if (!tracked.length) return changed;
   do {
     const { issues } = await linear(
-      `query SupportStates($after:String!){
+      `query SupportStates($after:String){
       issues(first:100,after:$after,filter:{team:{key:{eq:"CGS"}}}){
         nodes{id state{name}} pageInfo{hasNextPage endCursor}
       }
@@ -62,7 +62,7 @@ export async function changedSupport(db, linear) {
   return changed;
 }
 
-export const reviewQuery = `query SupportReview($id:String!,$after:String!){
+export const reviewQuery = `query SupportReview($id:String!,$after:String){
       viewer{id}
       issue(id:$id){ state{name} history(first:50,after:$after){
         nodes{createdAt toState{name} actor{id name}} pageInfo{hasNextPage endCursor}

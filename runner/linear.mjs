@@ -642,8 +642,12 @@ export async function syncDesk(db, lookup, log, interrupt) {
     if (errors.length < 5) errors.push([args[0], /^Linear: /.test(args[1]) ? args[1].slice(0,180) : ""].join(" ").trim());
   };
   try {
-    const changedIds = await changedSupport(db, linear);
-    if (quick && !changedIds.size) return;
+    // A failed fast poll must not disable the full support/release sync.
+    const changedIds = await changedSupport(db, linear).catch(err => {
+      report("CGS reviewer poll failed", err.message);
+      return new Set();
+    });
+    if (quick && !changedIds.size && !errors.length) return;
     if (!quick) nextDesk = Date.now() + 15 * 60000;
     await reconcileDesk(db, linear, lookup, report, { changedIds, quick, interrupt, health: reviewHealth });
   } catch (err) {

@@ -210,3 +210,20 @@ test(
     assert.equal((await current()).reviewer_state, "On hold");
   },
 );
+
+test("Linear accepts the first page without a cursor, then uses the server cursor on both queries", async () => {
+  const row = { linear_id: "issue", state: "Needs decision", reviewer_since: "2026-12-05" };
+  const issue = { id: "issue", state: { name: "On hold" } };
+  const seen = [];
+  const linear = async (query, { after }) => {
+    assert.match(query, /\$after:\s*String\)/);
+    seen.push(after);
+    const pageInfo = { hasNextPage: after === null, endCursor: after ? null : "second" };
+    if (query.includes("SupportStates")) return { issues: { nodes: after ? [issue] : [], pageInfo } };
+    const change = { createdAt: "2026-12-06", actor: { id: "reviewer" }, toState: issue.state };
+    return { viewer: { id: "app" }, issue: { ...issue, history: { nodes: after ? [change] : [], pageInfo } } };
+  };
+  assert.deepEqual(await changedSupport(async () => [row], linear), new Set(["issue"]));
+  assert.equal(await readReview(async () => "applied", linear, row, issue), "applied");
+  assert.deepEqual(seen, [null, "second", null, "second"]);
+});
