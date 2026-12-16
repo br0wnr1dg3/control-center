@@ -31,6 +31,10 @@ export async function handleSupportDecide(request: Request, env: ReviewEnv & { A
 
   if (!action && request.method === "GET") return new Response(render(row, env.AGENTMAIL_CONSOLE_URL || AGENTMAIL_CONSOLE), { headers: PAGE_HEADERS });
   if (action && request.method === "POST") {
+    if (action === "start") {
+      const {data: policy,error} = await db.from("support_sender_review").select("sender_verified").eq("task_id",row.task_id).maybeSingle();
+      if (error || policy?.sender_verified === false) return new Response("An approved sender must send a verified request before work can start.", {status:403});
+    }
     const decision = action === "start" ? "start" : "no_action";
     // Only a task still waiting moves: pressed twice, or after someone decided in the app, changes nothing.
     const { data: moved } = await db

@@ -70,6 +70,9 @@ export function assessment(row, children, issues, prs, now = Date.now()) {
     phase = "No action";
     action = "No reply required";
     attention = false;
+  } else if (row.blocked_draft || row.sender_verified === false) {
+    phase = "Needs decision";
+    action = row.blocked_draft ? "Hold draft. Check recipient against approved senders" : "Hold request. Ask for a verified email from an approved sender";
   } else if (row.status === "new" || row.status === "needs_you" || approval || human || missing || abandoned) {
     phase = "Needs decision";
     action =
@@ -134,7 +137,7 @@ export function assessment(row, children, issues, prs, now = Date.now()) {
     owner = "Support";
     action = queued || row.status === "ready" && row.kind === "agent" ? "Check runner pickup" : "Check stalled work";
   }
-  if (untracked && draft && !unavailable && !human && !approval) action = "Check for a linked fix before sending";
+  if (untracked && draft && phase === "Reply ready") action = "Check for a linked fix before sending";
   const flags = [
     (attention || stuck) && "Needs action",
     engineering && "Engineering",
@@ -159,7 +162,7 @@ export function assessment(row, children, issues, prs, now = Date.now()) {
     stage,
     flags,
     stale,
-    communication: (unavailable ? "Draft unconfirmed" : row.inbox_check === "edited" ? "Edited in AgentMail" : communication) + (owed ? " · update owed" : ""),
+    communication: (row.blocked_draft ? "Draft on hold" : unavailable ? "Draft unconfirmed" : row.inbox_check === "edited" ? "Edited in AgentMail" : communication) + (owed ? " · update owed" : ""),
     activity: new Date(progress).toISOString(),
     issues,
     prs,
@@ -260,6 +263,8 @@ export async function reconcileDesk(db, linear, lookup, log = console.log) {
   const children = await db(
     "tasks?parent_id=in.(" + rows.map((r) => r.task_id) + ")&select=id,parent_id,kind,status,external_ref,links,updated_at",
   );
+  const checks = await db("support_sender_review?task_id=in.("+rows.map(r=>r.task_id)+")");
+  const policy = new Map(checks.map(c=>[c.task_id,c]));
   const prs = new Map();
   for (const row of rows) {
     try {
@@ -312,7 +317,7 @@ export async function reconcileDesk(db, linear, lookup, log = console.log) {
         row.draft_question = draft?.awaits_reply;
         row.inbox_check = draft?.inbox_check;
       }
-      const desk = assessment(row, tasks, issues, pulls);
+      const desk = assessment({...row,...policy.get(row.task_id)}, tasks, issues, pulls);
       const fallback = desk.phase === "Needs decision" ? "Investigating" : "With engineering";
       const state = board.states.has(desk.phase) ? desk.phase : fallback;
       desk.setup_pending = board.errors;

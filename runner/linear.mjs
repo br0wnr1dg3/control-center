@@ -632,7 +632,21 @@ let nextDesk = 0;
 export async function syncDesk(db, lookup, log) {
   if (Date.now() < nextDesk || !(await hasCredentials())) return;
   nextDesk = Date.now() + 15 * 60000;
-  await reconcileDesk(db, linear, lookup, log);
+  const errors = [];
+  const report = (...args) => {
+    log(...args);
+    // Only persist operation names and Linear API messages, never request bodies.
+    if (errors.length < 5) errors.push([args[0], /^Linear: /.test(args[1]) ? args[1].slice(0,180) : ""].join(" ").trim());
+  };
+  try {
+    await reconcileDesk(db, linear, lookup, report);
+  } catch (err) {
+    report("CGS sync failed", err.message);
+    nextDesk = Date.now() + 3 * 60000;
+  }
+  await db("support_inboxes?linear_team=eq.CGS", {
+    method: "PATCH", prefer: "return=minimal", body: { desk_sync: { checked_at: new Date().toISOString(), errors } },
+  });
 }
 
 let lastPoll = 0;

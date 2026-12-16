@@ -52,7 +52,7 @@ test("reconciliation preserves the request, avoids duplicate views and does not 
     views = [];
   const db = async (path, opt) => {
     if (path.startsWith("support_threads")) return [r];
-    if (path.startsWith("tasks")) return [];
+    if (path.startsWith("tasks") || path.startsWith("support_sender_review")) return [];
     if (path.startsWith("support_tickets")) {
       r = { ...r, ...opt.body };
       return;
@@ -112,4 +112,10 @@ test("an old draft alone does not reopen an explicitly closed case", () => {
   const desk = read({status:"done", desired:"Resolved", drafted_at:"2026-12-03"});
   assert.equal(desk.phase, "Resolved");
   assert.deepEqual(desk.flags, []);
+});
+
+test("a prior draft for a removed sender is held even if a PR landed", () => {
+  const desk = read({blocked_draft:true,drafted_at:"2026-12-10"},[],[],[{state:"landed"}]);
+  assert.equal(desk.phase,"Needs decision");
+  assert.match(desk.action,/Hold draft/);
 });

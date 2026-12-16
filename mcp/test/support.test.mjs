@@ -657,3 +657,16 @@ test("a CGS thank-you leaves the promised follow-up open and reviewer edits are 
   const state=ok(await db.from("support_threads").select("owed,answered").eq("task_id",task.id).single());
   assert.deepEqual(state,{owed:true,answered:false});
 });
+
+test("switching to named senders blocks legacy approval links and flags existing drafts",async()=>{
+  const held=await send({from:"not-allowed@outside.example"});
+  const waiting=await send({subject:"Draft before restriction"});
+  const draft=await tool("draft_reply",{id:waiting.task.id,body:"Draft"});
+  assert.equal(draft.isError,false);
+  const {token}=ok(await db.from("support_decisions").select("token").eq("task_id",held.task.id).single());
+  ok(await db.from("support_inboxes").update({named_senders_only:true,allowed_senders:[BOSS]}).eq("inbox_id",INBOX));
+  const res=await fetch(BASE+"/support/"+token+"/start",{method:"POST"});
+  assert.equal(res.status,403);
+  const policy=ok(await db.from("support_sender_review").select("sender_verified,blocked_draft").eq("task_id",waiting.task.id).single());
+  assert.deepEqual(policy,{sender_verified:false,blocked_draft:true});
+});

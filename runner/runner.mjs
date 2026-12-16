@@ -1458,8 +1458,10 @@ const finished = (state) => state === "completed" || state === "canceled";
 // isn't live after all, a person takes it from the comment it leaves.
 export async function queueSupportFollowUps({ landed = ghLanded, issues = supportWork } = {}) {
   const owed = await db("support_threads?owed=is.true&follow_up_queued_at=is.null&select=task_id,sent_draft,status,kind,linear_id,identifier,linear_team,awaits_reply");
+  const held = new Set(owed.length ? (await db("support_sender_review?sender_verified=is.false&select=task_id")).map(r=>r.task_id) : []);
   const queued = [];
   for (const thread of owed) {
+    if (held.has(thread.task_id)) continue;
     if (thread.linear_team === "CGS" && thread.awaits_reply) continue;
     const waiting = thread.status === "done" || (thread.status === "ready" && thread.kind === "human");
     if (!waiting) continue; // an agent has it, or it was never approved
