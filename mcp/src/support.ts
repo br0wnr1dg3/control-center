@@ -413,7 +413,11 @@ async function followUp(
   // A live session (working, or waiting on the owner) gets the comment typed in by the runner. A task
   // the agent finished or handed back for review is woken. One a person cancelled, or that is still
   // waiting in New for its first approval, stays as it is.
-  const wake = inbox.auto_start && (task.status === "done" || (task.status === "ready" && task.kind === "human"));
+  const review = inbox.linear_team === "CGS"
+    ? (await db.from("support_tickets").select("reviewer_state").eq("task_id",task.id).maybeSingle()).data?.reviewer_state
+    : null;
+  const wake = inbox.auto_start && review !== "On hold" &&
+    (review === "No action" || task.status === "done" || (task.status === "ready" && task.kind === "human"));
   if (wake) Object.assign(patch, { kind: "agent", status: "ready", question: null });
   await db.from("tasks").update(patch).eq("id", task.id);
   if (wake) await db.from("task_events").insert({ task_id: task.id, kind: "status", body: `handed back to an agent: ${who} replied by email`, actor: "email" });

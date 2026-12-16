@@ -1,3 +1,4 @@
+import { changedSupport } from "./support-review.mjs";
 import { reconcileDesk } from "./support-desk.mjs";
 // Linear sync: issues delegated to Control Center become agent tasks, and what happens to those tasks goes
 // back to the issue as comments and status changes. A delegation only approves the work if it was made by
@@ -628,10 +629,12 @@ export async function drainOutbox(db, owner, log = () => {}) {
 
 // ---------- Called from the runner's tick ----------
 
-let nextDesk = 0;
-export async function syncDesk(db, lookup, log) {
-  if (Date.now() < nextDesk || !(await hasCredentials())) return;
-  nextDesk = Date.now() + 15 * 60000;
+let nextDesk = 0, nextReview = 0;
+const reviewHealth = {};
+export async function syncDesk(db, lookup, log, interrupt) {
+  if (Date.now() < nextReview || !(await hasCredentials())) return;
+  nextReview = Date.now() + 60000;
+  const quick = Date.now() < nextDesk;
   const errors = [];
   const report = (...args) => {
     log(...args);
@@ -639,13 +642,16 @@ export async function syncDesk(db, lookup, log) {
     if (errors.length < 5) errors.push([args[0], /^Linear: /.test(args[1]) ? args[1].slice(0,180) : ""].join(" ").trim());
   };
   try {
-    await reconcileDesk(db, linear, lookup, report);
+    const changedIds = await changedSupport(db, linear);
+    if (quick && !changedIds.size) return;
+    if (!quick) nextDesk = Date.now() + 15 * 60000;
+    await reconcileDesk(db, linear, lookup, report, { changedIds, quick, interrupt, health: reviewHealth });
   } catch (err) {
     report("CGS sync failed", err.message);
     nextDesk = Date.now() + 3 * 60000;
   }
   await db("support_inboxes?linear_team=eq.CGS", {
-    method: "PATCH", prefer: "return=minimal", body: { desk_sync: { checked_at: new Date().toISOString(), errors } },
+    method: "PATCH", prefer: "return=minimal", body: { desk_sync: { checked_at: new Date().toISOString(), errors, controls: reviewHealth } },
   });
 }
 

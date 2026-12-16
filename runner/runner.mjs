@@ -1550,7 +1550,13 @@ async function checkDesk() {
         log("CGS: production deployment could not be verified for", pr.url);
         return result;
       }
-    }, log);
+    }, log, async id => {
+      const workspace = (await taskWorkspaces()).get(id);
+      if (!workspace) return;
+      const { surface } = await findTab(workspace);
+      if (!surface) throw new Error("Cannot identify active CGS support tab");
+      await cmux("send-key", "--workspace", workspace, "--surface", surface, "escape");
+    });
   } finally { checkingDesk = false; }
 }
 
@@ -1570,6 +1576,7 @@ export async function queueFirstUpdates() {
 export async function tick() {
   await queueDailyReviews().catch((err) => log("daily review:", err.message));
   await writeDailyReports().catch((err) => log("pr report:", err.message));
+  await checkDesk().catch(err => log("support desk:", err.message));
   await queueFirstUpdates().catch(err => log("support updates:", err.message));
   await queueSupportFollowUps().catch((err) => log("support follow-ups:", err.message));
   const tasks = await agentTasks();
@@ -1581,7 +1588,6 @@ export async function tick() {
   await cleanupWorktrees(workspaces).catch((err) => log("cleanup:", err.message));
   await syncRepos().catch((err) => log("repo sync:", err.message));
   await syncLinear(db, { owner: OWNER, log }).catch((err) => log("linear:", err.message));
-  void checkDesk().catch(err => log("support desk:", err.message));
   await dispatch(tasks, workspaces);
 }
 

@@ -95,7 +95,7 @@ export function updateMessage(u: Claimed, now: Date, since: Date, env: Pick<Upda
   if (u.items.every(i => i.team === "CGS")) {
     const phase = (i: Item) => i.desk?.phase ?? group(i);
     const open = u.items.filter(i => !["Resolved", "No action"].includes(phase(i)));
-    const drafts = open.filter(i => i.drafted_at && phase(i) !== "Needs decision").sort(oldestDraft);
+    const drafts = open.filter(i => i.drafted_at && !["Needs decision", "On hold", "Waiting on client"].includes(phase(i))).sort(oldestDraft);
     const approvals = new Set(u.engineering?.filter(t => t.status === "new" && t.support).map(t => t.support));
     const decisions = open.filter(i => !drafts.includes(i) && !(approvals.has(i.identifier) && i.desk?.action.startsWith("Review engineering")) && (i.held || i.desk?.flags.includes("Needs action") || (!i.desk && i.owed)))
       .sort((a,b) => Number(b.desk?.flags.includes("Stuck") ?? false) - Number(a.desk?.flags.includes("Stuck") ?? false));
@@ -115,7 +115,7 @@ export function updateMessage(u: Claimed, now: Date, since: Date, env: Pick<Upda
       for (const i of drafts.slice(0,3)) lines.push(`• ${label(i)} ${title(i)} · ${thread(i).replace("|Open in AgentMail>", i.desk?.stale || Date.parse(i.drafted_at!) < since.getTime() ? "|Recheck draft>" : "|Review draft>")}`);
     }
     const count = (...names: string[]) => open.filter(i => names.includes(phase(i))).length;
-    lines.push(`${count("With engineering","In development","In testing")} with engineering · ${count("Waiting on client")} waiting on customer · ${u.items.filter(i => phase(i) === "Resolved").length} resolved`);
+    lines.push(`${count("With engineering","In development","In testing")} with engineering · ${count("Waiting on client")} waiting on customer · ${count("On hold")} on hold · ${u.items.filter(i => phase(i) === "Resolved").length} resolved`);
     const workspace = u.items.find(i=>i.url)?.url?.match(/^https:\/\/linear\.app\/[\w-]+/)?.[0];
     if (workspace) lines.push(`<${workspace}/team/CGS/all|Open support board>`);
     return { text: lines.join("\n"), unfurl_links: false };

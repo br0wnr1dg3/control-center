@@ -80,7 +80,7 @@ test("reconciliation preserves the request, avoids duplicate views and does not 
       views.push(v.input);
       return { customViewCreate: { success: true } };
     }
-    if (q.includes("SupportDetails")) return { issue };
+    if (q.includes("SupportDetails") || q.includes("SupportCurrent")) return { issue };
     if (q.includes("DeskUpdate")) {
       writes++;
       issue.state.name = v.input.stateId;
@@ -98,7 +98,7 @@ test("reconciliation preserves the request, avoids duplicate views and does not 
       (...args) => assert.fail(args.join(" ")),
     );
   const before = await prepareBoard(linear, assert.fail);
-  assert.equal(before.errors.length, 7);
+  assert.equal(before.errors.length, 8);
   assert.equal(views.length, 0);
   await prepareBoard(linear, assert.fail, true);
   await prepareBoard(linear, assert.fail, true);
@@ -106,7 +106,7 @@ test("reconciliation preserves the request, avoids duplicate views and does not 
   await run();
   assert.equal(writes, 1);
   assert.equal(views.length, 4);
-  assert.equal(states.length, 4);
+  assert.equal(states.length, 5);
   assert.equal(issue.state.name, "Needs decision");
   assert.equal(descriptionFor(r.desk, issue.description), issue.description);
   assert.match(issue.description, /Team note\n\n> original$/);

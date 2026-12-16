@@ -30,6 +30,8 @@ export async function handleSupportDecide(request: Request, env: ReviewEnv & { A
   if (!row) return new Response("Not found", { status: 404 });
 
   if (!action && request.method === "GET") return new Response(render(row, env.AGENTMAIL_CONSOLE_URL || AGENTMAIL_CONSOLE), { headers: PAGE_HEADERS });
+  const { data: ticket } = await db.from("support_tickets").select("reviewer_state").eq("task_id",row.task_id).maybeSingle();
+  if (ticket?.reviewer_state) return new Response(render(row, env.AGENTMAIL_CONSOLE_URL || AGENTMAIL_CONSOLE, ticket.reviewer_state), { headers: PAGE_HEADERS });
   if (action && request.method === "POST") {
     if (action === "start") {
       const {data: policy,error} = await db.from("support_sender_review").select("sender_verified").eq("task_id",row.task_id).maybeSingle();
@@ -72,7 +74,7 @@ const STATUS: Record<string, string> = {
   cancelled: "Marked as needing no reply.",
 };
 
-export function render(row: Decision, consoleUrl: string) {
+export function render(row: Decision, consoleUrl: string, review?: string) {
   const t = row.task;
   const who = [t.requested_by?.name, t.requested_by?.email && `<${t.requested_by.email}>`].filter(Boolean).join(" ") || "Unknown sender";
   const why = whyOf(t.description);
@@ -80,7 +82,7 @@ export function render(row: Decision, consoleUrl: string) {
   const thread = t.external_ref?.inbox_id && t.external_ref?.id
     ? `${consoleUrl}/dashboard/inboxes/${encodeURIComponent(t.external_ref.inbox_id)}?view=inbox&thread=${encodeURIComponent(t.external_ref.id)}`
     : null;
-  const choices = t.status === "new"
+  const choices = review ? `<p class="decided">Linear · ${escapeHtml(review)}. Manage this case on the CGS board.</p>` : t.status === "new"
     ? `<div class="do">
   <form method="post" action="${decidePath(row.token)}/start"><button>Start it</button></form>
   <form method="post" action="${decidePath(row.token)}/dismiss"><button class="quiet">No reply needed</button></form>

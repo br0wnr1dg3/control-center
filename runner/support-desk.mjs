@@ -1,3 +1,4 @@
+import { reviewerDesk, readReview, reviewQuery } from "./support-review.mjs";
 import { resolutionEvidence, finishSupport } from "./support-release.mjs";
 import { isDeepStrictEqual } from "node:util";
 // CGS is the shared support queue. Only the summary, desk labels and workflow state
@@ -8,7 +9,12 @@ const views = {
   "Customer updates owed": "#9333EA",
   Stuck: "#DC2626",
 };
-const phases = { "Needs decision": "#D97706", "In development": "#2563EB", "In testing": "#9333EA" };
+const phases = {
+  "On hold": "#64748B",
+  "Needs decision": "#D97706",
+  "In development": "#2563EB",
+  "In testing": "#9333EA",
+};
 const day = 86400000;
 const done = (state) => ["completed", "canceled"].includes(state);
 const closed = (phase) => ["Resolved", "No action"].includes(phase);
@@ -261,6 +267,10 @@ export async function prepareBoard(linear, log, apply = false) {
   if (!team) throw new Error("No CGS team visible");
   const states = nameMap(team.states.nodes),
     labels = nameMap(team.labels.nodes);
+  for (const name of ["On hold", "Investigating", "Waiting on client", "No action", "Resolved"]) {
+    const actual = team.states.nodes.find((s) => s.name.toLowerCase() === name.toLowerCase());
+    if (actual) states.set(name, actual.id);
+  }
   const errors = [];
   for (const [name, color] of Object.entries(phases)) {
     if (states.has(name)) continue;
@@ -324,12 +334,29 @@ export const deskQuery = `query SupportDetails($id:String!){
 const prPattern = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)\b/;
 const refPattern = /^https:\/\/linear\.app\/[^/]+\/issue\/(CGC-\d+)\b/;
 
-export async function reconcileDesk(db, linear, lookup, log = console.log) {
-  const rows = await db(
-    "support_threads?linear_team=eq.CGS&identifier=not.is.null&select=task_id,linear_id,identifier,task_updated_at,labels,created_at,desired,kind,status,eng_open,drafted_at,sent_at,answered,awaits_reply,owed,follow_up,links,message_id,desk,state",
-  );
+export async function reconcileDesk(
+  db,
+  linear,
+  lookup,
+  log = console.log,
+  { changedIds, quick, health, interrupt = async () => {} } = {},
+) {
+  const columns =
+    "reviewer_state,reviewer_since,task_id,linear_id,identifier,task_updated_at,labels,created_at,desired,kind,status,eng_open,drafted_at,sent_at,answered,awaits_reply,owed,follow_up,links,message_id,desk,state";
+  const query = "support_threads?linear_team=eq.CGS&identifier=not.is.null&select=" + columns;
+  const rows = (await db(query)).filter((r) => !quick || changedIds.has(r.linear_id));
   if (!rows.length) return;
   const board = await prepareBoard(linear, log);
+  if (health) {
+    health.missing = board.errors;
+    if (!quick) {
+      // Check the runner app can read state transitions without changing any ticket.
+      const sample = await linear(reviewQuery, { id: rows[0].linear_id, after: null }).catch((err) =>
+        log("CGS history:", err.message),
+      );
+      health.history = !!(sample?.viewer?.id && sample.issue?.history?.nodes);
+    }
+  }
   const children = await db(
     "tasks?parent_id=in.(" +
       rows.map((r) => r.task_id) +
@@ -342,6 +369,7 @@ export async function reconcileDesk(db, linear, lookup, log = console.log) {
     try {
       const tasks = children.filter((c) => c.parent_id === row.task_id && c.status !== "cancelled");
       if (
+        !changedIds?.has(row.linear_id) &&
         closed(row.desired) &&
         closed(row.state) &&
         !row.eng_open &&
@@ -351,6 +379,13 @@ export async function reconcileDesk(db, linear, lookup, log = console.log) {
       )
         continue;
       const { issue } = await linear(deskQuery, { id: row.linear_id });
+      const decision = await readReview(db, linear, row, issue, interrupt);
+      if (decision === "retry") continue;
+      if (decision === "applied" || decision === "stale") {
+        const [fresh] = await db(query + "&task_id=eq." + row.task_id);
+        if (!fresh) continue;
+        Object.assign(row, fresh);
+      }
       const related = [...issue.relations.nodes, ...issue.inverseRelations.nodes]
         .filter((r) => ["related", "blocks"].includes(r.type))
         .map((r) => r.relatedIssue ?? r.issue)
@@ -402,7 +437,12 @@ export async function reconcileDesk(db, linear, lookup, log = console.log) {
       }
       Object.assign(row, policy.get(row.task_id));
       row.resolution = await resolutionEvidence(db, row, pulls);
-      const desk = assessment(row, tasks, issues, pulls);
+      const desk = reviewerDesk(row, assessment(row, tasks, issues, pulls));
+      if (decision === "unverified" && !row.reviewer_state) {
+        desk.phase = "Needs decision";
+        desk.action = "Cannot investigate until an approved sender emails a verified request";
+        desk.flags = ["Needs action"];
+      }
       if (desk.phase === "Resolved" && row.status === "ready" && row.kind === "human" && row.resolution.verified) {
         if (!(await finishSupport(db, row, pulls[0].release))) continue;
       }
@@ -418,7 +458,14 @@ export async function reconcileDesk(db, linear, lookup, log = console.log) {
         if (!id || current.has(id) === desk.flags.includes(name)) continue;
         (input[current.has(id) ? "removedLabelIds" : "addedLabelIds"] ??= []).push(id);
       }
-      if (issue.state.name !== state && board.states.has(state)) input.stateId = board.states.get(state);
+      if (issue.state.name.toLowerCase() !== state.toLowerCase() && board.states.has(state)) {
+        // GitHub checks may have taken a while. Never overwrite a newer selection.
+        const check = await linear("query SupportCurrent($id:String!){issue(id:$id){state{name}}}", {
+          id: row.linear_id,
+        });
+        if (check.issue.state.name !== issue.state.name) continue;
+        input.stateId = board.states.get(state);
+      }
       const changed = !isDeepStrictEqual(desk, row.desk);
       const description = descriptionFor(desk, issue.description, desk.assignee);
       if ((changed || !issue.description?.startsWith("## Support status")) && description !== issue.description)

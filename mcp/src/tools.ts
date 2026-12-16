@@ -426,6 +426,10 @@ export function buildServer(env: Env) {
       if (!task) return fail(`CC-${id} not found.`);
       if (ref?.source !== "email" || !ref.id || !ref.inbox_id || !ref.message_id) return fail(`CC-${id} didn't come from a support email, so there is nobody to reply to.`);
 
+      const { data: review, error: reviewError } = await db.from("support_tickets").select("reviewer_state").eq("task_id", id).maybeSingle();
+      if (reviewError) return fail(reviewError.message);
+      if (review?.reviewer_state && review.reviewer_state !== "Investigating")
+        return fail("Support processing paused or closed in Linear. A reviewer must resume it before continuing.");
       const { data: pending, error: lookupError } = await db.from("email_messages").select("update_due_at")
         .eq("message_id", ref.message_id).eq("task_id", id).maybeSingle();
       if (lookupError) return fail(lookupError.message);
@@ -613,6 +617,10 @@ export function buildServer(env: Env) {
         .maybeSingle();
       if (error) return fail(error.message);
       if (!parent) return fail(`CC-${id} not found.`);
+      const { data: review, error: reviewError } = await db.from("support_tickets").select("reviewer_state").eq("task_id", id).maybeSingle();
+      if (reviewError) return fail(reviewError.message);
+      if (review?.reviewer_state && review.reviewer_state !== "Investigating")
+        return fail("Support processing paused or closed in Linear. A reviewer must resume it before continuing.");
       const team = parent.team as unknown as { key: string; linear_teams: string[] } | null;
       const linearTeam = team?.linear_teams?.[0];
       if (!linearTeam) return fail(`CC-${id}'s team has no Linear team in its settings, so there is nowhere to open a ticket. Hand the change to ${o} with add_human_task instead.`);

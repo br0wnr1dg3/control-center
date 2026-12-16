@@ -701,3 +701,36 @@ test("switching to named senders blocks legacy approval links and flags existing
   const policy=ok(await db.from("support_sender_review").select("sender_verified,blocked_draft").eq("task_id",waiting.task.id).single());
   assert.deepEqual(policy,{sender_verified:false,blocked_draft:true});
 });
+
+test("Linear pauses and closures survive webhooks, suppress drafting, and never approve engineering", async () => {
+  const {task,msg} = await send({from:BOSS,subject:"Testing status transitions",text:"Maybe something is wrong"});
+  ok(await db.rpc("ensure_support_tickets"));
+  const {linear_id} = ok(await db.from("support_tickets").update({identifier:"CGS-9001",state:"Needs decision"}).eq("task_id",task.id).select().single());
+  const state = async () => ok(await db.from("support_threads").select("*").eq("task_id",task.id).single());
+  let time=Date.now()+1000;
+  const move = async p_state => {
+    const command = {p_task:task.id,p_issue:linear_id,p_state,p_at:new Date(++time).toISOString(),p_actor:"Reviewer",p_message:(await state()).message_id};
+    assert.equal(ok(await db.rpc("apply_cgs_review",command)),"applied");
+    assert.equal(ok(await db.rpc("apply_cgs_review",command)),"stale");
+  };
+  const reply = (text,from=BOSS) => send({from,thread_id:msg.thread_id,text});
+  const sends = mail.sends.length;
+  await move("On hold");
+  const held = await reply("Another detail");
+  assert.equal((await state()).message_id,held.msg.message_id);
+  assert.equal((await state()).kind,"human");
+  assert.equal((await state()).reviewer_state,"On hold");
+  assert.equal((await tool("draft_reply",{id:task.id,body:"Should be blocked"})).isError,true);
+  assert.equal((await tool("open_ticket",{id:task.id,title:"Should be blocked",description:"Read only"})).isError,true);
+  await move("Waiting on client");
+  await reply("Here it is");
+  assert.equal((await state()).kind,"agent");
+  await move("Resolved");
+  assert.equal((await state()).desired,"Resolved");
+  await move("No action");
+  assert.equal((await state()).status,"cancelled");
+  await reply("A new request");
+  assert.equal((await state()).status,"ready");
+  assert.equal((await state()).kind,"agent");
+  assert.equal(mail.sends.length,sends);
+});
