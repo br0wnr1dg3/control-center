@@ -1,0 +1,49 @@
+#!/usr/bin/env node
+// Send this task's email through AgentMail. Only works for a task made by a recurring task that the owner
+// has let send email (in the app), from that recurring task's inbox to addresses on its list, once per task.
+// Every other task saves drafts for a person to send.
+//
+//   cc-send-email [<task id>] --subject "<subject>" (--text "<body>" | --text-file <file> | --html-file <file>)
+//                 [--to a@x.com,b@y.com] [--from <inbox>] [--attach <file>]...
+//
+// --to defaults to everyone on the list; --from to the recurring task's inbox. The task defaults to
+// $CC_TASK_ID (set for runner sessions). The send is logged on the task. Prints what was sent as JSON.
+
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const { Refused, readAttachment, sendEmail } = await import(
+  pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), "..", "send-email.mjs")).href
+);
+
+const args = process.argv.slice(2);
+const flag = (name) => {
+  const i = args.indexOf(`--${name}`);
+  return i >= 0 ? args.splice(i, 2)[1] : undefined;
+};
+const attachments = [];
+for (let file; (file = flag("attach")) !== undefined; ) attachments.push(file);
+const subject = flag("subject");
+const textFile = flag("text-file");
+const htmlFile = flag("html-file");
+const text = flag("text") ?? (textFile && readFileSync(textFile, "utf8"));
+const html = htmlFile && readFileSync(htmlFile, "utf8");
+const to = flag("to")?.split(",").map((a) => a.trim()).filter(Boolean);
+const from = flag("from");
+const taskId = (args[0] ?? process.env.CC_TASK_ID ?? "").replace(/^cc-/i, "");
+
+if (!/^\d+$/.test(taskId) || !subject || (!text && !html) || args.length > 1) {
+  console.error(
+    'usage: cc-send-email [<task id>] --subject "<subject>" (--text "<body>" | --text-file <file> | --html-file <file>) [--to a@x.com,b@y.com] [--from <inbox>] [--attach <file>]...   (task defaults to $CC_TASK_ID)',
+  );
+  process.exit(2);
+}
+
+try {
+  const sent = await sendEmail({ taskId: Number(taskId), from, to, subject, text, html, attachments: attachments.map(readAttachment) });
+  console.log(JSON.stringify(sent, null, 2));
+} catch (err) {
+  console.error(err instanceof Refused ? `Refused: ${err.message}` : `cc-send-email failed: ${err.message}`);
+  process.exit(err instanceof Refused ? 3 : 1);
+}

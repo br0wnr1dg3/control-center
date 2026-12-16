@@ -48,6 +48,8 @@ struct BoardAPI {
         req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("return=representation", forHTTPHeaderField: "Prefer")
+        // Marks the owner's own changes: only these may let a recurring task send email (owner_request()).
+        req.setValue("app", forHTTPHeaderField: "x-cc-client")
         if let body { req.httpBody = try JSONSerialization.data(withJSONObject: body) }
         let (data, response) = try await URLSession.shared.data(for: req)
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
@@ -124,6 +126,20 @@ struct BoardAPI {
 
     func deleteWebhook(_ id: Int) async throws {
         _ = try await request("webhooks?id=eq.\(id)", method: "DELETE")
+    }
+
+    // ---------- Recurring tasks ----------
+
+    func fetchRecurring(team: Int) async throws -> [RecurringTask] {
+        try await get("recurring_overview?team_id=eq.\(team)&select=*&order=id")
+    }
+
+    func updateRecurring(_ id: Int, _ fields: [String: Any]) async throws {
+        _ = try await request("recurring_tasks?id=eq.\(id)", method: "PATCH", body: fields)
+    }
+
+    func deleteRecurring(_ id: Int) async throws {
+        _ = try await request("recurring_tasks?id=eq.\(id)", method: "DELETE")
     }
 
     func fetchInbox() async throws -> [InboxItem] {

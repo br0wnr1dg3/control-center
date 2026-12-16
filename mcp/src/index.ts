@@ -9,6 +9,7 @@ import { handleReviewList } from "./review-list";
 import { announceReports, handlePrReport } from "./pr-report";
 import { guarded, logThrown } from "./review-shared";
 import { announce } from "./slack";
+import { spawnRecurringTasks } from "./recurring";
 import { checkSupportDrafts } from "./support";
 import { handleSupportDecide } from "./support-decide";
 import { announceSupportUpdates } from "./support-update";
@@ -151,6 +152,8 @@ export default {
     if (new Date(event.scheduledTime).getUTCMinutes() % 15 === 0) {
       await checkSupportDrafts(env as EmailEnv).catch(err => console.error("support draft check:",err.message));
     }
+    // Recurring tasks first: the webhooks then tell other apps about the tasks they made in the same run.
+    await spawnRecurringTasks(env, event.scheduledTime).catch((err) => console.error("recurring:", err.message));
     await Promise.all([runWebhookCron(env, event.scheduledTime), announce(env).catch((err) => console.error("slack:", err)), announceReports(env).catch((err) => console.error("slack:", err)), announceSupportUpdates(env).catch((err) => console.error("slack:", err))]);
   },
 } satisfies ExportedHandler<Env>;

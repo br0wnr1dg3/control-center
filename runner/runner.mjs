@@ -453,7 +453,14 @@ ${reviewSteps(id)}
   2. complete_task(id=${id}, summary=<merged: PR, one line each, merge commit; fixed along the way; held: PR and reason>).`;
 }
 
-function taskPrompt(task, sessionId, dir, comments, activity, team, project, repo, folder, files = []) {
+// The email exception (README, "Recurring tasks"): a task made by a recurring task the owner let send email
+// is told it may, and exactly from where and to whom. Every other task only ever drafts.
+export function sendEmailNote(task, template) {
+  if (!task.recurring_task_id || !template?.may_send_email || !template.email_from || !template.email_to?.length) return null;
+  return `\nSending email (an exception ${OWNER} set up for this recurring task, R-${template.id}): this task may send ONE email with \`cc-send-email --subject "<subject>" (--text-file <file> | --html-file <file>) [--attach <file>]... [--to <addresses>]\`. It sends from ${template.email_from} to ${template.email_to.join(", ")} (all of them unless --to names some); it refuses any other sender or recipient, and a second send. Do the work and check it first, then send it as the description says, and say in your summary what went to whom. Every other email is still a draft or a human task.`;
+}
+
+function taskPrompt(task, sessionId, dir, comments, activity, team, project, repo, folder, files = [], sendNote = null) {
   const id = task.id;
   const repos = [...(project?.repos ?? []), ...(team?.repos ?? [])];
   const meta = [
@@ -474,6 +481,7 @@ function taskPrompt(task, sessionId, dir, comments, activity, team, project, rep
     team?.github && `${team.name}'s GitHub: ${team.github}`,
     task.description && `\nTask description:\n${task.description}`,
     task.external_ref && externalNote(task),
+    sendNote,
     task.external_ref?.inbox_id === "tech-support@challengergray.live" &&
       "CGS support sessions are read-only for engineering, including older threads. This overrides any instructions to implement a fix in this session. Investigate, link existing work or use open_ticket. Never start or approve engineering work. Every change requires separate human approval in Control Center.",
     files.length && `\nAttached to the task (screenshots and files from ${OWNER}; open each with Read before starting):\n${files.map((f) => `- ${f}`).join("\n")}`,
@@ -559,14 +567,15 @@ async function launch(task, { resume = false } = {}) {
     cwd = existing ?? teamDir ?? dir;
   } else {
     sessionId = randomUUID();
-    const [comments, activity, files] = await Promise.all([
+    const [comments, activity, files, [template]] = await Promise.all([
       db(`task_comments?task_id=eq.${task.id}&order=created_at&select=id,author,author_name,body,attachments,for_agent`).then((c) => withAttachments(task.id, c)),
       db(`task_events?task_id=eq.${task.id}&order=created_at&select=kind,body`),
       taskAttachments(task),
+      task.recurring_task_id ? db(`recurring_tasks?id=eq.${task.recurring_task_id}&select=id,may_send_email,email_from,email_to`) : [],
     ]);
     await writeFile(
       join(dir, "prompt.md"),
-      taskPrompt(task, sessionId, dir, comments, activity, team, project, worktree && repo, folder, files),
+      taskPrompt(task, sessionId, dir, comments, activity, team, project, worktree && repo, folder, files, sendEmailNote(task, template)),
     );
     await markDelivered(comments.filter((c) => c.author === "me" || c.author === "reviewer" || c.for_agent));
     claudeArgs = `--session-id ${sessionId}`;

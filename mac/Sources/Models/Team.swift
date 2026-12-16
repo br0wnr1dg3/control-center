@@ -104,6 +104,45 @@ struct Webhook: Codable, Identifiable, Equatable {
     }
 }
 
+/// A task made again every week (README, "Recurring tasks"). Read from recurring_overview.
+struct RecurringTask: Codable, Identifiable, Equatable {
+    static let weekdays = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
+    let id: Int
+    var title: String
+    var description: String?
+    var teamId: Int?
+    var project: String?
+    var repo: String?
+    var kind: String
+    var labels: [String]
+    var weekday: Int        // ISO: 1 Monday … 7 Sunday
+    var atTime: String      // HH:MM
+    var timeZone: String
+    var active: Bool
+    var lastOccurrence: String?
+    var lastTaskId: Int?
+    var nextAt: String?
+    var maySendEmail: Bool
+    var emailFrom: String?
+    var emailTo: [String]
+
+    var schedule: String { "\(Self.weekdays[max(0, min(6, weekday - 1))])s at \(atTime) (\(timeZone))" }
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, description, project, repo, kind, labels, weekday, active
+        case teamId = "team_id"
+        case atTime = "at_time"
+        case timeZone = "time_zone"
+        case lastOccurrence = "last_occurrence"
+        case lastTaskId = "last_task_id"
+        case nextAt = "next_at"
+        case maySendEmail = "may_send_email"
+        case emailFrom = "email_from"
+        case emailTo = "email_to"
+    }
+}
+
 extension Color {
     init?(hex: String) {
         let digits = hex.trimmingCharacters(in: CharacterSet(charactersIn: "#"))
