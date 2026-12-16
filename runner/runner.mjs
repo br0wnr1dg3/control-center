@@ -16,6 +16,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { releaseLookup } from "./support-release.mjs";
 import { supportWork, syncLinear, syncDesk } from "./linear.mjs";
 
 const run = promisify(execFile);
@@ -1433,7 +1434,7 @@ async function pullStatus(pr) {
     json(["pr", "view", pr.url, "--json", "state,baseRefName,mergeCommit,updatedAt"]),
     json(["repo", "view", pr.repo, "--json", "defaultBranchRef"]),
   ]);
-  const result = state => ({ state, updated_at: info.updatedAt });
+  const result = state => ({ state, updated_at: info.updatedAt, merge: info.mergeCommit?.oid });
   if (info.state !== "MERGED") return result(info.state === "CLOSED" ? "closed" : "open");
   const main = repo.defaultBranchRef?.name;
   if (!main) throw new Error("Unknown default branch");
@@ -1447,10 +1448,11 @@ async function ghLanded(pr) {
   return state === "staging" ? "open" : state;
 }
 
-const FOLLOW_UP_NOTE = (why) =>
+const FOLLOW_UP_NOTE = (why, cgs) =>
   `${why} The last reply on this thread told the requester something was still to come, and nobody has gone back to them. ` +
   "Check, reading only, that what it promised is now true in production (the change is deployed, and it worked for the people or records they named). " +
-  "If it is, save a short follow-up with draft_reply saying what was done, in their terms, without follow_up. " +
+  (cgs ? 'If it is, first add a comment starting with "Production verified: " describing the live checks and results. Then save ' : "If it is, save ") +
+  "a short follow-up with draft_reply saying what was done, in their terms, without follow_up. " +
   "If part of it is still missing, or needs a person to do something, draft nothing: say what is missing in a comment. Either way hand the task back for review as before.";
 
 const LINEAR_ISSUE = /^https:\/\/linear\.app\/[^/]+\/issue\/([A-Z][A-Z0-9]*-\d+)/;
@@ -1468,7 +1470,7 @@ const finished = (state) => state === "completed" || state === "canceled";
 // done), the task goes back to an agent to draft that answer. Once per reply: if the agent finds the work
 // isn't live after all, a person takes it from the comment it leaves.
 export async function queueSupportFollowUps({ landed = ghLanded, issues = supportWork } = {}) {
-  const owed = await db("support_threads?owed=is.true&follow_up_queued_at=is.null&select=task_id,sent_draft,status,kind,linear_id,identifier,linear_team,awaits_reply");
+  const owed = await db("support_threads?owed=is.true&follow_up_queued_at=is.null&select=task_id,sent_draft,status,kind,linear_id,identifier,linear_team,awaits_reply,desk");
   const held = new Set(owed.length ? (await db("support_sender_review?sender_verified=is.false&select=task_id")).map(r=>r.task_id) : []);
   const queued = [];
   for (const thread of owed) {
@@ -1491,6 +1493,14 @@ export async function queueSupportFollowUps({ landed = ghLanded, issues = suppor
         const m = PR_URL.exec(l.url ?? "");
         if (m) prs.set(m[0].toLowerCase(), { repo: m[1], number: Number(m[2]), url: m[0] });
       }
+      // The desk also discovers PRs attached to Linear. Don't spend the one-shot
+      // follow-up on a merge while the CareerSuite production release is pending.
+      if (thread.linear_team === "CGS") {
+        const known = thread.desk?.prs ?? [];
+        const linked = [...prs.values(), ...known].filter(p =>
+          /^https:\/\/github\.com\/Challenger-Gray-Christmas\/career-suite-new\/pull\//i.test(p.url));
+        if (linked.some(p => !known.some(k => k.url.toLowerCase() === p.url.toLowerCase() && k.release))) continue;
+      }
       const states = await Promise.all([...prs.values()].map(async (pr) => ({ ...pr, state: await landed(pr) })));
       if (states.some((p) => p.state === "open")) continue;
       const done = states.filter((p) => p.state === "landed");
@@ -1505,7 +1515,7 @@ export async function queueSupportFollowUps({ landed = ghLanded, issues = suppor
         method: "PATCH", body: { follow_up_queued_at: new Date().toISOString() }, prefer: "return=representation",
       });
       if (!claimed?.length) continue;
-      await db("task_comments", { method: "POST", body: { task_id: thread.task_id, author: "claude", for_agent: true, body: FOLLOW_UP_NOTE(why) } });
+      await db("task_comments", { method: "POST", body: { task_id: thread.task_id, author: "claude", for_agent: true, body: FOLLOW_UP_NOTE(why, thread.linear_team === "CGS") } });
       await db(`tasks?id=eq.${thread.task_id}`, { method: "PATCH", body: { kind: "agent", status: "ready", question: null } });
       await db("task_events", { method: "POST", body: { task_id: thread.task_id, kind: "status", actor: "runner", body: `handed back to an agent for the follow-up: ${why}` } });
       // The board follows Linear: a person's task for an issue closed there is finished too.
@@ -1527,7 +1537,20 @@ async function checkDesk() {
   if (checkingDesk) return;
   checkingDesk = true;
   try {
-    await syncDesk(db, pullStatus, log);
+    const release = releaseLookup(async (path, jq) => {
+      const { stdout } = await run("gh", ["api", path, "--jq", jq], { timeout: 30000 });
+      return jq === ".status" ? stdout.trim() : JSON.parse(stdout);
+    });
+    await syncDesk(db, async (pr, previous) => {
+      const result = await pullStatus(pr);
+      if (result.state !== "landed") return result;
+      try {
+        return { ...result, ...await release(pr, result.merge, previous) };
+      } catch {
+        log("CGS: production deployment could not be verified for", pr.url);
+        return result;
+      }
+    }, log);
   } finally { checkingDesk = false; }
 }
 

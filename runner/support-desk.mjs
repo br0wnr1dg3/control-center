@@ -1,3 +1,4 @@
+import { resolutionEvidence, finishSupport } from "./support-release.mjs";
 import { isDeepStrictEqual } from "node:util";
 // CGS is the shared support queue. Only the summary, desk labels and workflow state
 // are managed here. Keep human notes, original requests and unrelated labels intact.
@@ -24,6 +25,7 @@ export function assessment(row, children, issues, prs, now = Date.now()) {
   const review = prs.some((p) => p.state === "open");
   const staged = prs.some((p) => p.state === "staging");
   const landed = prs.some((p) => p.state === "landed");
+  const deployed = landed && prs.every((p) => p.state === "landed" && p.release && p.deployed_at);
   const abandoned = prs.some((p) => p.state === "closed") && !landed && !review && !staged;
   const testing = open.some((i) => /^(in testing|testing|qa in progress)$/i.test(i.name));
   const engineering = Boolean(issues.length || prs.length || row.eng_open || queued || coding);
@@ -31,7 +33,32 @@ export function assessment(row, children, issues, prs, now = Date.now()) {
   // A person may have explicitly closed the case with an obsolete draft still in AgentMail.
   const draft = Boolean(row.drafted_at) && row.status !== "done";
   const waiting = row.answered && row.awaits_reply && !draft;
-  const owed = row.owed || (row.answered && row.follow_up) || (work && row.answered && !waiting);
+  const shipped = deployed && !open.length && !queued && !coding && !row.eng_open && !approval;
+  const proof = row.resolution ?? {};
+  const resolved =
+    shipped &&
+    !work &&
+    !row.drafted_at &&
+    !row.awaits_reply &&
+    !row.follow_up &&
+    !row.owed &&
+    row.sender_verified &&
+    !row.blocked_draft &&
+    proof.final &&
+    proof.verified &&
+    (row.answered || proof.ack);
+  // A human can finish a ticket after reviewing the latest inbound reply.
+  // The sent webhook alone can also mark a task done, so still check for proof.
+  const reviewed =
+    row.status === "done" &&
+    row.desired === "Resolved" &&
+    !work &&
+    !row.follow_up &&
+    !row.owed &&
+    !row.awaits_reply &&
+    !row.answered;
+  const updateDue = shipped && !waiting && !proof.final && row.status !== "done";
+  const owed = updateDue || row.owed || (row.answered && row.follow_up) || (work && row.answered && !waiting);
   const progress = Math.max(
     ...[
       row.task_updated_at,
@@ -49,7 +76,8 @@ export function assessment(row, children, issues, prs, now = Date.now()) {
     (unavailable ||
       now - Date.parse(row.drafted_at) > day ||
       [...prs, ...issues].some((x) => Date.parse(x.updated_at) > Date.parse(row.drafted_at)));
-  const untracked = !engineering && !human && (row.owed || (draft && row.labels.includes("bug") && !row.draft_question));
+  const untracked =
+    !engineering && !human && (row.owed || (draft && row.labels.includes("bug") && !row.draft_question));
   function engineeringStage() {
     if (approval) return "Awaiting human approval";
     if (missing) return "PR status unavailable";
@@ -57,6 +85,7 @@ export function assessment(row, children, issues, prs, now = Date.now()) {
     if (testing) return "Testing underway";
     if (staged) return "Merged to staging, testing unconfirmed";
     if (abandoned) return "PR closed without merge";
+    if (deployed) return "Deployed to production";
     if (landed) return "Merged to production branch, deployment unconfirmed";
     if (coding || open.some((i) => i.state === "started")) return "Work started";
     if (queued || open.length) return "Queued";
@@ -120,7 +149,18 @@ export function assessment(row, children, issues, prs, now = Date.now()) {
           : queued
             ? "Await engineering pickup"
             : "Track linked engineering work";
-  } else if (row.owed || (landed && !row.answered)) {
+  } else if (resolved || reviewed) {
+    phase = "Resolved";
+    attention = false;
+    action = "No action required";
+  } else if (deployed) {
+    phase = "Needs decision";
+    action = updateDue
+      ? "Verify the outcome and send the customer update"
+      : !row.answered && !proof.ack
+        ? "Review the latest customer reply"
+        : "Verify the production outcome before closing";
+  } else if (row.owed || landed) {
     phase = "Needs decision";
     action = untracked ? "Locate work behind promised update" : "Verify production and prepare customer update";
   } else if (row.desired === "Resolved" && !work) {
@@ -143,21 +183,26 @@ export function assessment(row, children, issues, prs, now = Date.now()) {
   if (untracked && draft && phase === "Reply ready") action = "Check for a linked fix before sending";
   const flags = [
     (attention || stuck) && "Needs action",
-    engineering && "Engineering",
+    engineering && !shipped && "Engineering",
     (owed || draft) && "Customer updates owed",
     stuck && "Stuck",
   ].filter((f) => f && !closed(phase));
-  const communication = draft
-    ? stale
-      ? "Draft needs rechecking"
-      : "Draft ready"
-    : waiting
-      ? "Waiting for customer"
-      : row.answered
-        ? "Reply sent"
-        : row.sent_at
-          ? "Customer replied"
-          : "No reply recorded";
+  const communication =
+    resolved && proof.ack
+      ? "Customer acknowledged the update"
+      : reviewed && row.sent_at
+        ? "Customer reply reviewed"
+        : draft
+          ? stale
+            ? "Draft needs rechecking"
+            : "Draft ready"
+          : waiting
+            ? "Waiting for customer"
+            : row.answered
+              ? "Reply sent"
+              : row.sent_at
+                ? "Customer replied"
+                : "No reply recorded";
   return {
     phase,
     action,
@@ -188,7 +233,9 @@ export function descriptionFor(desk, description, assignee) {
       : (description ?? "");
   const links = [
     ...desk.issues.map((i) => "[" + i.identifier + "](" + i.url + ") · " + i.name),
-    ...desk.prs.map((p) => "[PR #" + p.number + "](" + p.url + ") · " + p.state),
+    ...desk.prs.map(
+      (p) => "[PR #" + p.number + "](" + p.url + ") · " + (p.release ? "[Deployed](" + p.release + ")" : p.state),
+    ),
   ];
   return [
     heading,
@@ -246,14 +293,17 @@ export async function prepareBoard(linear, log, apply = false) {
         labels.set(name, r.issueLabelCreate.issueLabel.id);
       }
       if (!data.customViews.nodes.some((v) => v.name === name)) {
-        const r = await linear("mutation DeskView($input:CustomViewCreateInput!){customViewCreate(input:$input){success}}", {
-          input: {
-            teamId: team.id,
-            name,
-            shared: true,
-            filterData: { team: { id: { eq: team.id } }, labels: { some: { id: { eq: labels.get(name) } } } },
+        const r = await linear(
+          "mutation DeskView($input:CustomViewCreateInput!){customViewCreate(input:$input){success}}",
+          {
+            input: {
+              teamId: team.id,
+              name,
+              shared: true,
+              filterData: { team: { id: { eq: team.id } }, labels: { some: { id: { eq: labels.get(name) } } } },
+            },
           },
-        });
+        );
         if (!r.customViewCreate.success) throw new Error("Could not create " + name);
       }
     } catch (e) {
@@ -281,7 +331,9 @@ export async function reconcileDesk(db, linear, lookup, log = console.log) {
   if (!rows.length) return;
   const board = await prepareBoard(linear, log);
   const children = await db(
-    "tasks?parent_id=in.(" + rows.map((r) => r.task_id) + ")&select=id,parent_id,kind,status,external_ref,links,updated_at",
+    "tasks?parent_id=in.(" +
+      rows.map((r) => r.task_id) +
+      ")&select=id,parent_id,kind,status,external_ref,links,updated_at",
   );
   const checks = await db("support_sender_review?task_id=in.(" + rows.map((r) => r.task_id) + ")");
   const policy = new Map(checks.map((c) => [c.task_id, c]));
@@ -306,7 +358,9 @@ export async function reconcileDesk(db, linear, lookup, log = console.log) {
       const links = [row, ...tasks].flatMap((t) => t.links ?? []).map((l) => l.url ?? "");
       const refs = new Set(
         [
-          ...tasks.map((c) => c.external_ref?.source === "linear" && !c.external_ref.pending && c.external_ref.linear_id),
+          ...tasks.map(
+            (c) => c.external_ref?.source === "linear" && !c.external_ref.pending && c.external_ref.linear_id,
+          ),
           ...links.map((u) => refPattern.exec(u)?.[1]),
         ].filter(Boolean),
       );
@@ -329,15 +383,29 @@ export async function reconcileDesk(db, linear, lookup, log = console.log) {
       const pulls = [];
       for (const [url, repo, number] of matches) {
         if (pulls.some((p) => p.url === url)) continue;
-        if (!prs.has(url)) prs.set(url, await lookup({ url, repo, number }).catch(() => ({ state: "unknown" })));
+        if (!prs.has(url))
+          prs.set(
+            url,
+            await lookup(
+              { url, repo, number },
+              row.desk?.prs?.find((p) => p.url === url),
+            ).catch(() => ({ state: "unknown" })),
+          );
         pulls.push({ url, number, ...prs.get(url) });
       }
       if (row.drafted_at) {
-        const [draft] = await db("email_drafts?task_id=eq." + row.task_id + "&status=eq.draft&select=awaits_reply,inbox_check");
+        const [draft] = await db(
+          "email_drafts?task_id=eq." + row.task_id + "&status=eq.draft&select=awaits_reply,inbox_check",
+        );
         row.draft_question = draft?.awaits_reply;
         row.inbox_check = draft?.inbox_check;
       }
-      const desk = assessment({ ...row, ...policy.get(row.task_id) }, tasks, issues, pulls);
+      Object.assign(row, policy.get(row.task_id));
+      row.resolution = await resolutionEvidence(db, row, pulls);
+      const desk = assessment(row, tasks, issues, pulls);
+      if (desk.phase === "Resolved" && row.status === "ready" && row.kind === "human" && row.resolution.verified) {
+        if (!(await finishSupport(db, row, pulls[0].release))) continue;
+      }
       const fallback = desk.phase === "Needs decision" ? "Investigating" : "With engineering";
       const state = board.states.has(desk.phase) ? desk.phase : fallback;
       desk.setup_pending = board.errors;
