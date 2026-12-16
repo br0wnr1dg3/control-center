@@ -42,9 +42,10 @@ export function assessment(row, children, issues, prs, now = Date.now()) {
       ...prs.map((p) => p.updated_at),
     ].map((d) => Date.parse(d) || 0),
   );
+  const unavailable = draft && ["missing","unknown"].includes(row.inbox_check);
   const stale =
     draft &&
-    (now - Date.parse(row.drafted_at) > day ||
+    (unavailable || now - Date.parse(row.drafted_at) > day ||
       [...prs, ...issues].some((x) => Date.parse(x.updated_at) > Date.parse(row.drafted_at)));
   const untracked = !engineering && !human && (row.owed || (draft && row.labels.includes("bug") && !row.draft_question));
   function engineeringStage() {
@@ -84,6 +85,9 @@ export function assessment(row, children, issues, prs, now = Date.now()) {
               : human
                 ? "Review outstanding manual work"
                 : "Answer the investigation question";
+  } else if (unavailable) {
+    phase = "Needs decision";
+    action = row.inbox_check === "missing" ? "Check whether the missing draft was sent" : "Verify draft in AgentMail";
   } else if (draft) {
     phase = "Reply ready";
     action = stale ? "Recheck draft against latest progress before sending" : "Review and send reply";
@@ -129,7 +133,7 @@ export function assessment(row, children, issues, prs, now = Date.now()) {
     owner = "Support";
     action = queued || row.status === "ready" && row.kind === "agent" ? "Check runner pickup" : "Check stalled work";
   }
-  if (untracked && draft) action = "Check for a linked fix before sending";
+  if (untracked && draft && !unavailable && !human && !approval) action = "Check for a linked fix before sending";
   const flags = [
     (attention || stuck) && "Needs action",
     engineering && "Engineering",
@@ -154,7 +158,7 @@ export function assessment(row, children, issues, prs, now = Date.now()) {
     stage,
     flags,
     stale,
-    communication: communication + (owed ? " · update owed" : ""),
+    communication: (unavailable ? "Draft unconfirmed" : row.inbox_check === "edited" ? "Edited in AgentMail" : communication) + (owed ? " · update owed" : ""),
     activity: new Date(progress).toISOString(),
     issues,
     prs,
@@ -303,8 +307,9 @@ export async function reconcileDesk(db, linear, lookup, log = console.log) {
         pulls.push({ url, number, ...prs.get(url) });
       }
       if (row.drafted_at) {
-        const [draft] = await db("email_drafts?task_id=eq." + row.task_id + "&status=eq.draft&select=awaits_reply");
+        const [draft] = await db("email_drafts?task_id=eq." + row.task_id + "&status=eq.draft&select=awaits_reply,inbox_check");
         row.draft_question = draft?.awaits_reply;
+        row.inbox_check = draft?.inbox_check;
       }
       const desk = assessment(row, tasks, issues, pulls);
       const fallback = desk.phase === "Needs decision" ? "Investigating" : "With engineering";

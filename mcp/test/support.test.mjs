@@ -85,6 +85,10 @@ function startFake() {
       return send(200, { message_id: "sent", thread_id: "t" });
     }
     const draft = req.url.match(/\/inboxes\/[^/]+\/drafts(?:\/([^/]+))?$/);
+    if (draft && req.method === "GET") {
+      const stored=mail.drafts.get(draft[1]);
+      return stored ? send(200,stored) : send(404,{});
+    }
     if (draft && req.method === "POST") {
       const id = `draft-${mail.drafts.size + 1}`;
       mail.drafts.set(id, JSON.parse(raw));
@@ -635,4 +639,21 @@ test("CGS defers a safe approved bug, queues one update and posts an action dige
   const digest = slack.find(s=>s.startsWith("*CGC Tech Support*"));
   assert.match(digest,/CGS-333.*CSV error.*Verify on staging/);
   assert.doesNotMatch(digest,/CC-\d+/);
+});
+
+test("a CGS thank-you leaves the promised follow-up open and reviewer edits are protected",async()=>{
+  ok(await db.from("support_inboxes").update({linear_team:"CGS"}).eq("inbox_id",INBOX));
+  const {task,msg} = await send({subject:"Promised change"});
+  const draft=await tool("draft_reply",{id:task.id,body:"Hi, we will follow up.",follow_up:true});
+  assert.equal(draft.isError,false);
+  const {agentmail_draft_id:id}=ok(await db.from("email_drafts").select("agentmail_draft_id").eq("task_id",task.id).single());
+  mail.drafts.get(id).text="Reviewed copy";
+  const replace=await tool("draft_reply",{id:task.id,body:"Please replace"});
+  assert.equal(replace.isError,true);
+  assert.equal(mail.drafts.get(id).text,"Reviewed copy");
+  ok(await db.from("email_drafts").update({status:"sent",sent_at:new Date(Date.now()-30000).toISOString()}).eq("task_id",task.id));
+  await send({thread_id:msg.thread_id,text:"Thank you!"});
+  ok(await db.rpc("ensure_support_tickets"));
+  const state=ok(await db.from("support_threads").select("owed,answered").eq("task_id",task.id).single());
+  assert.deepEqual(state,{owed:true,answered:false});
 });

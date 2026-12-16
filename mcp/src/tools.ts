@@ -427,7 +427,7 @@ export function buildServer(env: Env) {
         .eq("message_id", ref.message_id).eq("task_id", id).maybeSingle();
       if (lookupError) return fail(lookupError.message);
       if (pending?.update_due_at) return fail("An update is scheduled. Hand back to a person as ready without a draft. The runner will request the update.");
-      const { data: live } = await db.from("email_drafts").select("agentmail_draft_id,in_reply_to").eq("task_id", id).eq("status", "draft").maybeSingle();
+      const { data: live } = await db.from("email_drafts").select("agentmail_draft_id,in_reply_to,body").eq("task_id", id).eq("status", "draft").maybeSingle();
       // The draft people review is the one in the inbox, so without it there is nothing to hand over.
       let mailDraft: string;
       let recipients: { to: string[]; cc: string[] };
@@ -436,7 +436,7 @@ export function buildServer(env: Env) {
           inboxId: ref.inbox_id,
           inReplyTo: ref.message_id,
           body,
-          previous: live?.agentmail_draft_id ? { id: live.agentmail_draft_id, inReplyTo: live.in_reply_to } : null,
+          previous: live?.agentmail_draft_id ? { id: live.agentmail_draft_id, inReplyTo: live.in_reply_to, body: live.body } : null,
         }));
       } catch (err) {
         return fail(`The draft couldn't be saved in the inbox, so nothing was recorded: ${(err as Error).message}`);

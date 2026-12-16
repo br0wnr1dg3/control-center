@@ -100,3 +100,10 @@ test("reconciliation preserves the request, avoids duplicate views and does not 
   assert.equal(descriptionFor(r.desk, issue.description), issue.description);
   assert.match(issue.description, /Team note\n\n> original$/);
 });
+
+test("missing drafts are checked before assuming delivery",()=>{
+  const desk=read({drafted_at:"2026-12-14T23:00Z",inbox_check:"missing"});
+  assert.equal(desk.phase,"Needs decision");
+  assert.match(desk.action,/missing draft/);
+  assert.ok(desk.flags.includes("Stuck"));
+});

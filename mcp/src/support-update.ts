@@ -70,8 +70,8 @@ export function updateMessage(u: Claimed, now: Date, since: Date, env: Pick<Upda
   if (u.items.every(i => i.team === "CGS")) {
     const phase = (i: Item) => i.desk?.phase ?? group(i);
     const open = u.items.filter(i => !["Resolved", "No action"].includes(phase(i)));
-    const drafts = open.filter(i => i.drafted_at).sort(oldestDraft);
-    const decisions = open.filter(i => !i.drafted_at && (i.held || i.desk?.flags.includes("Needs action") || (!i.desk && i.owed)))
+    const drafts = open.filter(i => i.drafted_at && phase(i) !== "Needs decision").sort(oldestDraft);
+    const decisions = open.filter(i => !drafts.includes(i) && (i.held || i.desk?.flags.includes("Needs action") || (!i.desk && i.owed)))
       .sort((a,b) => Number(b.desk?.flags.includes("Stuck") ?? false) - Number(a.desk?.flags.includes("Stuck") ?? false));
     const label = (i: Item) => i.identifier ? name(i) : "New request";
     const title = (i: Item) => escape(i.title.replace(/^(Bug|Question|Request|Support): /, "").slice(0, 70));

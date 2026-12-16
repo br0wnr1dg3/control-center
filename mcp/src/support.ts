@@ -480,6 +480,39 @@ export async function labelMessage(env: EmailEnv, inboxId: string, messageId: st
   }
 }
 
+// A missing draft might have been sent outside the webhook. Never infer delivery or
+// delete a local record from a 404. Edits in the console belong to the reviewer.
+async function draftState(env: EmailEnv, inbox: string, id: string, body: string) {
+  try {
+    const res = await fetch(`${agentMail(env)}/inboxes/${encodeURIComponent(inbox)}/drafts/${encodeURIComponent(id)}`, {
+      headers: { Authorization: `Bearer ${apiKey(env)}` }, signal: AbortSignal.timeout(6000),
+    });
+    if (res.status === 404) return "missing";
+    if (!res.ok) return "unknown";
+    const data = await res.json() as { text?: string };
+    if (typeof data.text !== "string") return "unknown";
+    const normalize = (s: string) => s.replace(/\r\n/g, "\n").trim();
+    return normalize(body) === normalize(data.text) ? "present" : "edited";
+  } catch { return "unknown"; }
+}
+
+export async function checkSupportDrafts(env: EmailEnv) {
+  const db = database(env);
+  const {data: inboxes, error} = await db.from("support_inboxes").select("inbox_id").eq("linear_team","CGS");
+  if (error) throw error;
+  if (!inboxes?.length) return;
+  const pending = await db.from("email_drafts").select("id,inbox_id,agentmail_draft_id,body")
+    .in("inbox_id",inboxes.map(i=>i.inbox_id)).eq("status","draft").not("agentmail_draft_id","is",null)
+    .order("inbox_checked_at",{nullsFirst:true}).limit(15);
+  if (pending.error) throw pending.error;
+  for (const d of pending.data) {
+    const state = await draftState(env,d.inbox_id,d.agentmail_draft_id,d.body);
+    const {error} = await db.from("email_drafts").update({inbox_check:state,inbox_checked_at:new Date().toISOString()})
+      .eq("id",d.id).eq("status","draft");
+    if (error) throw error;
+  }
+}
+
 /**
  * Saves a reply as a draft in the inbox, where a person edits and sends it. This is as far as the
  * Worker goes: it never calls a send endpoint, and its AgentMail key needn't be allowed to.
@@ -488,7 +521,7 @@ export async function labelMessage(env: EmailEnv, inboxId: string, messageId: st
  */
 export async function saveMailDraft(
   env: EmailEnv,
-  o: { inboxId: string; inReplyTo: string; body: string; previous: { id: string; inReplyTo: string } | null },
+  o: { inboxId: string; inReplyTo: string; body: string; previous: { id: string; inReplyTo: string; body: string } | null },
 ): Promise<{ id: string; to: string[]; cc: string[] }> {
   // Previously held tasks and queued follow-ups can outlive a change to the list.
   const db = database(env);
@@ -500,6 +533,10 @@ export async function saveMailDraft(
     if (missing || !source?.trusted || !namedSender(inbox, source.from_address.toLowerCase())) {
       throw new Error("This sender is not verified and on the current list for this inbox.");
     }
+  }
+  if (inbox.linear_team === "CGS" && o.previous) {
+    const state = await draftState(env,o.inboxId,o.previous.id,o.previous.body);
+    if (state !== "present") throw new Error("Review the existing draft in AgentMail before replacing it (" + state + ").");
   }
   const recipients = await replyAll(env, o.inboxId, o.inReplyTo);
   const saved = (id: string) => ({ id, to: recipients.to ?? [], cc: recipients.cc ?? [] });

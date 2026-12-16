@@ -9,6 +9,7 @@ import { handleReviewList } from "./review-list";
 import { announceReports, handlePrReport } from "./pr-report";
 import { guarded, logThrown } from "./review-shared";
 import { announce } from "./slack";
+import { checkSupportDrafts } from "./support";
 import { handleSupportDecide } from "./support-decide";
 import { announceSupportUpdates } from "./support-update";
 import { buildServer } from "./tools";
@@ -147,6 +148,9 @@ export default {
   // Awaited rather than waitUntil, so a failed run shows as failed in the cron's event log.
   scheduled: async (event, env) => {
     // Slack's failures are its own: they mustn't make the webhook run look failed, or hold it up.
+    if (new Date(event.scheduledTime).getUTCMinutes() % 15 === 0) {
+      await checkSupportDrafts(env as EmailEnv).catch(err => console.error("support draft check:",err.message));
+    }
     await Promise.all([runWebhookCron(env, event.scheduledTime), announce(env).catch((err) => console.error("slack:", err)), announceReports(env).catch((err) => console.error("slack:", err)), announceSupportUpdates(env).catch((err) => console.error("slack:", err))]);
   },
 } satisfies ExportedHandler<Env>;
