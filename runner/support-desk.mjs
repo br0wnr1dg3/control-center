@@ -28,7 +28,8 @@ export function assessment(row, children, issues, prs, now = Date.now()) {
   const testing = open.some((i) => /^(in testing|testing|qa in progress)$/i.test(i.name));
   const engineering = Boolean(issues.length || prs.length || row.eng_open || queued || coding);
   const work = missing || review || staged || open.length || active.length || row.eng_open;
-  const draft = Boolean(row.drafted_at);
+  // A person may have explicitly closed the case with an obsolete draft still in AgentMail.
+  const draft = Boolean(row.drafted_at) && row.status !== "done";
   const waiting = row.answered && row.awaits_reply && !draft;
   const owed = row.owed || (row.answered && row.follow_up) || (work && row.answered && !waiting);
   const progress = Math.max(
@@ -267,7 +268,7 @@ export async function reconcileDesk(db, linear, lookup, log = console.log) {
         closed(row.desired) &&
         closed(row.state) &&
         !row.eng_open &&
-        !row.drafted_at &&
+        (!row.drafted_at || row.status === "done") &&
         !tasks.some((t) => t.status !== "done") &&
         (!row.desk || closed(row.desk.phase))
       )

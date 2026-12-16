@@ -107,3 +107,9 @@ test("missing drafts are checked before assuming delivery",()=>{
   assert.match(desk.action,/missing draft/);
   assert.ok(desk.flags.includes("Stuck"));
 });
+
+test("an old draft alone does not reopen an explicitly closed case", () => {
+  const desk = read({status:"done", desired:"Resolved", drafted_at:"2026-12-03"});
+  assert.equal(desk.phase, "Resolved");
+  assert.deepEqual(desk.flags, []);
+});
