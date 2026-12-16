@@ -1,9 +1,10 @@
-// The end-of-day support update: on weekday evenings, one Slack post per team listing every support
+// The end-of-day support update. CGS adds new engineering work and outstanding approvals daily.
+// On weekday evenings, one Slack post per team listing every support
 // thread still open and where it stands, and what was resolved since the last one. A reply drafted and
 // not sent is the step that waits on a person, so those come first, and one left more than a working
 // day is marked overdue. It only reads: sending stays a person's action in AgentMail.
 //
-// The cron runs every minute; claim_support_updates lets one run a day per team through. An evening
+// The cron runs every minute; claim_support_digest lets one run a day per team through. An evening
 // with nothing open and nothing resolved posts nothing.
 
 import { postToSlack, slackWebhooks, type SlackEnv } from "./slack";
@@ -29,7 +30,11 @@ type Item = {
   inbox: string;
   thread: string;
 };
-type Claimed = { team_key: string; team_name: string; items: Item[] };
+type Engineering = {
+  task: number; title: string; created: string; status: string; fresh: boolean; pending: boolean;
+  id: string | null; url: string | null; support: string | null; support_url: string | null;
+};
+type Claimed = { team_key: string; team_name: string; items: Item[]; engineering?: Engineering[] };
 
 const AGENTMAIL_CONSOLE = "https://console.agentmail.to";
 const LISTED = 15;
@@ -46,6 +51,7 @@ export function updateDue(now: Date, env: Pick<UpdateEnv, "TIMEZONE" | "SUPPORT_
   const hour = Number(env.SUPPORT_UPDATE_HOUR || 18);
   return {
     due: days.includes(String(weekday)) && Number(parts.hour) >= hour,
+    daily: Number(parts.hour) >= hour,
     day: now.toLocaleDateString("en-CA", { timeZone: env.TIMEZONE }),
     // Since the last update: a day back, and on a Monday over the weekend too.
     since: new Date(now.getTime() - (weekday === 1 ? 72 : 24) * HOUR),
@@ -60,6 +66,25 @@ const ago = (iso: string, now: Date) => {
   return days === 1 ? "yesterday" : `${days} days ago`;
 };
 
+function engineeringLines(tickets: Engineering[], now: Date) {
+  const fresh = tickets.filter(t => t.fresh);
+  const waiting = tickets.filter(t => t.status === "new");
+  const older = waiting.filter(t => !t.fresh);
+  const link = (id: string | null, url: string | null) =>
+    id && url?.startsWith("https://linear.app/") ? `<${url}|${escape(id)}>` : escape(id ?? "Sync pending");
+  const line = (t: Engineering) => {
+    const status = t.pending ? "waiting for Linear" : t.status === "new" ? "needs approval" :
+      t.status === "ready" ? "approved" : t.status.replace(/_/g, " ");
+    const source = t.support ? " · " + link(t.support, t.support_url) : "";
+    return `• ${link(t.id,t.url)} ${escape(t.title.replace(/\s+/g," ").slice(0,110))}${source} · ${status}${t.fresh ? "" : " · opened " + ago(t.created, now)}`;
+  };
+  const lines = [`*Engineering* · ${fresh.length} new · ${waiting.length} awaiting approval`];
+  if (fresh.length) lines.push("*Created since the last report*", ...fresh.map(line));
+  if (older.length) lines.push("*Still awaiting approval*", ...older.map(line));
+  if (waiting.length) lines.push("Review each change in Control Center. Move New to Ready to approve it.");
+  return lines;
+}
+
 export function updateMessage(u: Claimed, now: Date, since: Date, env: Pick<UpdateEnv, "AGENTMAIL_CONSOLE_URL"> = {}) {
   const name = (i: Item) => (i.url ? `<${i.url}|${escape(i.identifier ?? `CC-${i.task}`)}>` : `CC-${i.task}`);
   const base = (i: Item) => `• ${name(i)} ${escape(i.title)}${i.from ? ` · from ${escape(i.from)}` : ""}`;
@@ -71,11 +96,12 @@ export function updateMessage(u: Claimed, now: Date, since: Date, env: Pick<Upda
     const phase = (i: Item) => i.desk?.phase ?? group(i);
     const open = u.items.filter(i => !["Resolved", "No action"].includes(phase(i)));
     const drafts = open.filter(i => i.drafted_at && phase(i) !== "Needs decision").sort(oldestDraft);
-    const decisions = open.filter(i => !drafts.includes(i) && (i.held || i.desk?.flags.includes("Needs action") || (!i.desk && i.owed)))
+    const approvals = new Set(u.engineering?.filter(t => t.status === "new" && t.support).map(t => t.support));
+    const decisions = open.filter(i => !drafts.includes(i) && !(approvals.has(i.identifier) && i.desk?.action.startsWith("Review engineering")) && (i.held || i.desk?.flags.includes("Needs action") || (!i.desk && i.owed)))
       .sort((a,b) => Number(b.desk?.flags.includes("Stuck") ?? false) - Number(a.desk?.flags.includes("Stuck") ?? false));
     const label = (i: Item) => i.identifier ? name(i) : "New request";
     const title = (i: Item) => escape(i.title.replace(/^(Bug|Question|Request|Support): /, "").slice(0, 70));
-    const lines = ["*CGC Tech Support* · " + open.length + " open"];
+    const lines = ["*CGC Tech Support* · " + open.length + " open", ...engineeringLines(u.engineering ?? [],now)];
     if (decisions.length) {
       lines.push("*Needs attention (" + decisions.length + ")*");
       for (const i of decisions.slice(0, 4)) {
@@ -120,9 +146,9 @@ export function updateMessage(u: Claimed, now: Date, since: Date, env: Pick<Upda
 export async function announceSupportUpdates(env: UpdateEnv, now = new Date()) {
   const urls = slackWebhooks(env);
   if (!Object.keys(urls).length) return 0;
-  const { due, day, since } = updateDue(now, env);
-  if (!due) return 0;
-  const { data, error } = await serviceClient(env).rpc("claim_support_updates", { p_day: day, p_since: since.toISOString() });
+  const { due, daily, day, since } = updateDue(now, env);
+  if (!daily) return 0;
+  const { data, error } = await serviceClient(env).rpc("claim_support_digest", { p_day: day, p_since: since.toISOString(), p_cgs_only: !due });
   if (error) {
     console.error("slack: claiming support updates failed:", error.message);
     return 0;
@@ -130,8 +156,12 @@ export async function announceSupportUpdates(env: UpdateEnv, now = new Date()) {
   let sent = 0;
   for (const u of (data ?? []) as Claimed[]) {
     const url = urls[u.team_key.toLowerCase()] ?? urls["*"];
-    if (!url || !u.items.length) continue;
-    if (await postToSlack(url, updateMessage(u, now, since, env), `support update for ${u.team_key}`)) sent++;
+    const engineering = u.engineering ?? [];
+    if (!url || (!engineering.length && (!due || !u.items.length))) continue;
+    const message = !due || !u.items.length
+      ? { text: ["*CGC Tech Support*", ...engineeringLines(engineering, now)].join("\n"), unfurl_links: false }
+      : updateMessage(u, now, since, env);
+    if (await postToSlack(url, message, `support update for ${u.team_key}`)) sent++;
   }
   return sent;
 }

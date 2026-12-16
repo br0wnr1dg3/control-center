@@ -51,13 +51,13 @@ export function assessment(row, children, issues, prs, now = Date.now()) {
       [...prs, ...issues].some((x) => Date.parse(x.updated_at) > Date.parse(row.drafted_at)));
   const untracked = !engineering && !human && (row.owed || (draft && row.labels.includes("bug") && !row.draft_question));
   function engineeringStage() {
+    if (approval) return "Awaiting human approval";
     if (missing) return "PR status unavailable";
     if (review) return "PR open";
     if (testing) return "Testing underway";
     if (staged) return "Merged to staging, testing unconfirmed";
     if (abandoned) return "PR closed without merge";
     if (landed) return "Merged to production branch, deployment unconfirmed";
-    if (approval) return "Approval required";
     if (coding || open.some((i) => i.state === "started")) return "Work started";
     if (queued || open.length) return "Queued";
     return issues.length ? "Linked work closed" : "No linked engineering work";
@@ -84,7 +84,7 @@ export function assessment(row, children, issues, prs, now = Date.now()) {
           ? "Verify sender before starting"
           : "Review request and decide whether to start"
         : approval
-          ? "Review engineering approval"
+          ? "Review engineering scope in Control Center. Set to Ready only if approved"
           : missing
             ? "Check PR access"
             : abandoned

@@ -124,6 +124,7 @@ export function buildServer(env: Env) {
   const timeZone = env.TIMEZONE;
   const db = createClient(env.SUPABASE_URL, env.SUPABASE_SERVICE_ROLE_KEY, {
     auth: { persistSession: false },
+    global: { headers: { "x-cc-client": "mcp" } },
   });
 
   const server = new McpServer(
@@ -587,7 +588,7 @@ export function buildServer(env: Env) {
       description:
         "Open a Linear issue for a change to one of the team's apps, with a task for the work under the task the request came in on. " +
         "For a support email that needs a bug fix, feature or change; not for looking something up, and not for work you are doing yourself in this session. " +
-        `The work starts by itself only if someone the support inbox lists as able to approve work asked for it on that email thread; otherwise it waits for ${o}'s go-ahead, which this asks for. ` +
+        `CGS engineering tickets always require a separate human approval in Control Center. Other inboxes may allow automatic approval from named requesters. Unapproved work waits for ${o}'s go-ahead, which this asks for. ` +
         "The issue appears in Linear within a minute, and what the working agent does is reported there.",
       inputSchema: z.object({
         id: taskId.describe("The task the request came in on"),
@@ -627,15 +628,15 @@ export function buildServer(env: Env) {
 
       // Approved only by a proven message, on this thread, from someone the inbox trusts with that.
       const ref = parent.external_ref as { source?: string; inbox_id?: string; message_id?: string } | null;
-      let scheduleUpdate = false;
+      let requiresDecision = false;
       let approvedBy: string | null = null;
       if (start !== false && ref?.source === "email" && ref.inbox_id) {
         const [{ data: inbox }, { data: messages }] = await Promise.all([
           db.from("support_inboxes").select("*").eq("inbox_id", ref.inbox_id).maybeSingle(),
           db.from("email_messages").select("from_address").eq("task_id", id).eq("trusted", true),
         ]);
-        scheduleUpdate = inbox?.linear_team === "CGS" && parent.labels?.includes("bug") && parent.priority !== 1;
-        const approvers = ((inbox?.approvers ?? []) as string[]).map((a) => a.trim().toLowerCase());
+        requiresDecision = inbox?.linear_team === "CGS";
+        const approvers = ((requiresDecision ? [] : inbox?.approvers ?? []) as string[]).map((a) => a.trim().toLowerCase());
         approvedBy = (messages ?? []).map((m) => m.from_address as string).find((a) => approvers.includes(a.toLowerCase())) ?? null;
       }
 
@@ -665,17 +666,12 @@ export function buildServer(env: Env) {
         { task_id: task.id, kind: "note", body: approvedBy ? `ticket from CC-${id}; ${approvedBy} asked for the work on the thread` : `ticket from CC-${id}; waiting for approval`, actor: "claude" },
       ]);
       if (!approvedBy) {
-        const why = start === false ? "Only a ticket was asked for" : "Nobody who can approve work asked for it on the thread";
-        await db.from("notifications").insert({ task_id: task.id, kind: "handoff", body: `A ticket is being opened in Linear for this change. ${why}, so the work starts once you approve it.` });
-      }
-      let scheduled = false;
-      if (approvedBy && scheduleUpdate && ref?.message_id) {
-        const { data } = await db.from("email_messages").update({ update_due_at: new Date(Date.now() + 30 * 60000).toISOString() })
-          .eq("message_id", ref.message_id).eq("task_id", id).eq("trusted", true).select("message_id");
-        scheduled = Boolean(data?.length);
+        const why = requiresDecision ? "CGS requires a human decision on every change" :
+          start === false ? "Only a ticket was asked for" : "Nobody who can approve work asked for it on the thread";
+        await db.from("notifications").insert({ task_id: task.id, kind: "handoff", body: `A ticket is being opened in Linear for this change. ${why}. Review the scope and set the engineering task to Ready to approve it.` });
       }
       return ok({
-        update_scheduled: scheduled,
+        update_scheduled: false,
         task: `CC-${task.id}`,
         linear: "the issue is opened within a minute",
         work: approvedBy ? "starts by itself in its own session once the issue is open" : `waits for ${o}'s go-ahead, which has been asked for`,
@@ -702,7 +698,7 @@ export function buildServer(env: Env) {
       }
       const flagged = await db.from("tasks").update({ today: true }).in("id", ids);
       if (flagged.error) return fail(flagged.error.message);
-      await db.from("tasks").update({ status: "ready" }).in("id", ids).eq("status", "new");
+      await db.from("tasks").update({ status: "ready" }).in("id", ids).eq("status", "new").eq("support_approval_required", false);
       const { data } = await db.from("tasks").select("id,title,kind,status").in("id", ids).order("sort_order");
       return ok((data ?? []).map(withKey));
     },

@@ -130,3 +130,11 @@ test("a prior draft for a removed sender is held even if a PR landed", () => {
   assert.equal(desk.phase, "Needs decision");
   assert.match(desk.action, /Hold draft/);
 });
+
+test("an engineering approval takes priority over a draft or an apparently started issue", () => {
+  const desk = read({ drafted_at: "2026-12-14T22:00Z" }, [{ status: "new", kind: "agent" }], [{ state: "started" }]);
+  assert.equal(desk.phase, "Needs decision");
+  assert.equal(desk.stage, "Awaiting human approval");
+  assert.match(desk.action, /Control Center/);
+  assert.ok(desk.flags.includes("Needs action"));
+});

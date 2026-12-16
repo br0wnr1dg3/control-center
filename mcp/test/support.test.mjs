@@ -617,14 +617,36 @@ test("mail waiting for a go-ahead has a page, linked from Slack, that starts it 
   assert.match(await (await page(tokens[drop.task.id])).text(), /needing no reply/);
 });
 
-test("CGS defers a safe approved bug, queues one update and posts an action digest", async () => {
+test("CGS requires explicit approval even for a listed approver and reports new and carried tickets", async () => {
   ok(await db.from("support_inboxes").update({linear_team:"CGS"}).eq("inbox_id",INBOX));
+  ok(await db.from("support_updates").delete().eq("team_id",team.id));
+  ok(await db.from("support_updates").insert({team_id:team.id,day:"2000-01-01"}));
   const {task,msg} = await send({from:BOSS,subject:"CSV error"});
   assert.match(task.description,/Never implement a change/);
   const ticket = await tool("open_ticket",{id:task.id,title:"Repair CSV",description:"Fix upload"});
+  assert.equal(ticket.isError,false);
+  assert.match(ticket.text,/go-ahead/);
+  const work = ok(await db.from("tasks").select("*").eq("parent_id",task.id).single());
+  assert.equal(work.external_ref.start,false);
+  assert.equal(work.support_approval_required,true);
+  assert.equal(work.status,"new");
+  const premature = await db.from("tasks").update({status:"ready"}).eq("id",work.id);
+  assert.ok(premature.error);
+  const ref = {source:"linear",id:"CGC-101",url:"https://linear.app/x/issue/CGC-101",linear_id:work.external_ref.linear_id};
+  ok(await db.from("tasks").update({external_ref:ref}).eq("id",work.id));
+  assert.equal((await tool("update_task",{id:work.id,status:"ready"})).isError,true);
+  await tool("plan_today",{ids:[work.id],replace:false});
+  assert.equal(ok(await db.from("tasks").select("status").eq("id",work.id).single()).status,"new");
+  assert.equal(ok(await db.from("email_messages").select("update_due_at").eq("message_id",msg.message_id).single()).update_due_at,null);
+  ok(await db.from("tasks").update({status:"ready"}).eq("id",work.id));
   const early = await tool("draft_reply",{id:task.id,body:"A fix is in progress."});
   assert.equal(early.isError,true);
-  assert.match(ticket.text,/update_scheduled.?.?\s*true/);
+  const feature = await send({from:BOSS,subject:"Another feature",text:"Please add a field."});
+  await tool("open_ticket",{id:feature.task.id,title:"New field",description:"Make a field",start:true});
+  const other = ok(await db.from("tasks").select("*").eq("parent_id",feature.task.id).single());
+  assert.equal(other.external_ref.start,false);
+  ok(await db.from("tasks").update({external_ref:{...ref,id:"CGC-102",url:"https://linear.app/x/issue/CGC-102",linear_id:other.external_ref.linear_id},
+    created_at:new Date(Date.now()-5*86400000).toISOString()}).eq("id",other.id));
   ok(await db.from("tasks").update({kind:"human",status:"ready"}).eq("id",task.id));
   const params = {p_task:task.id,p_message:msg.message_id,p_note:"Check the PR",p_has_pr:false};
   assert.equal(ok(await db.rpc("queue_support_update",params)),false);
@@ -633,12 +655,21 @@ test("CGS defers a safe approved bug, queues one update and posts an action dige
   ok(await db.rpc("ensure_support_tickets"));
   ok(await db.from("support_tickets").update({identifier:"CGS-333",url:"https://linear.app/test/issue/CGS-333",
     desk:{phase:"Needs decision",flags:["Needs action"],action:"Verify on staging"}}).eq("task_id",task.id));
-  ok(await db.from("support_updates").delete().eq("team_id",team.id));
   slack.length=0;
   await fetch(BASE+"/__scheduled");
   const digest = slack.find(s=>s.startsWith("*CGC Tech Support*"));
   assert.match(digest,/CGS-333.*CSV error.*Verify on staging/);
   assert.doesNotMatch(digest,/CC-\d+/);
+  assert.match(digest,/1 new · 1 awaiting approval/);
+  assert.match(digest,/CGC-101.*Repair CSV.*CGS-333.*approved/);
+  assert.match(digest,/Still awaiting approval[\s\S]*CGC-102.*New field.*needs approval/);
+  assert.equal((digest.match(/Repair CSV/g)??[]).length,1);
+  await fetch(BASE+"/__scheduled");
+  assert.equal(slack.filter(s=>s.startsWith("*CGC Tech Support*")).length,1);
+  const weekend = {p_day:"2099-01-10",p_since:new Date().toISOString(),p_cgs_only:true};
+  const next = ok(await db.rpc("claim_support_digest",weekend)).find(r=>r.team_key===TEAM);
+  assert.deepEqual(next.engineering.map(e=>[e.id,e.fresh]),[["CGC-102",false]]);
+  assert.equal(ok(await db.rpc("claim_support_digest",weekend)).length,0);
 });
 
 test("a CGS thank-you leaves the promised follow-up open and reviewer edits are protected",async()=>{

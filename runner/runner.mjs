@@ -474,6 +474,8 @@ function taskPrompt(task, sessionId, dir, comments, activity, team, project, rep
     team?.github && `${team.name}'s GitHub: ${team.github}`,
     task.description && `\nTask description:\n${task.description}`,
     task.external_ref && externalNote(task),
+    task.external_ref?.inbox_id === "tech-support@challengergray.live" &&
+      "CGS support sessions are read-only for engineering, including older threads. This overrides any instructions to implement a fix in this session. Investigate, link existing work or use open_ticket. Never start or approve engineering work. Every change requires separate human approval in Control Center.",
     files.length && `\nAttached to the task (screenshots and files from ${OWNER}; open each with Read before starting):\n${files.map((f) => `- ${f}`).join("\n")}`,
     task.links?.length && `\nLinks:\n${task.links.map((l) => `- ${l.title}: ${l.url}`).join("\n")}`,
     comments.length && `\nComments:\n${comments.map((c) => `- ${c.author === "external" ? `${c.author_name ?? "external"} (external)` : c.author}: ${c.body}`).join("\n")}`,
