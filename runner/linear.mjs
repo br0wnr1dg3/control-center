@@ -1,3 +1,4 @@
+import { syncConversations } from "./support-conversation.mjs";
 import { changedSupport } from "./support-review.mjs";
 import { reconcileDesk } from "./support-desk.mjs";
 // Linear sync: issues delegated to Control Center become agent tasks, and what happens to those tasks goes
@@ -647,7 +648,13 @@ export async function syncDesk(db, lookup, log, interrupt) {
       report("CGS reviewer poll failed", err.message);
       return new Set();
     });
-    if (quick && !changedIds.size && !errors.length) return;
+    const previousCount = reviewHealth.discussions;
+    if (!errors.length) {
+      const count = await syncConversations(db, linear, changedIds, interrupt, report)
+        .catch(err => report("CGS discussion poll failed", err.message));
+      if (count !== undefined) reviewHealth.discussions = count;
+    }
+    if (quick && !changedIds.size && !errors.length && previousCount === reviewHealth.discussions) return;
     if (!quick) nextDesk = Date.now() + 15 * 60000;
     await reconcileDesk(db, linear, lookup, report, { changedIds, quick, interrupt, health: reviewHealth });
   } catch (err) {

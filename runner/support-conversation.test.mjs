@@ -1,0 +1,225 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { decisionMessage, latestDecision, parseDecision, syncConversations } from "./support-conversation.mjs";
+
+test("explicit commands only, keep the investigation scope separate", () => {
+  for (const s of [
+    "Investigate?",
+    "Investigate this",
+    "I think no action",
+    "> Resolved",
+    "No action. Wait",
+    "On hold?",
+    "Approve",
+    "Start coding",
+    "Resolved\nNo action",
+    "Investigate. " + "x".repeat(2001),
+  ])
+    assert.equal(parseDecision(s), undefined);
+  assert.deepEqual(parseDecision(" investigate. Check similar cases too. "), {
+    state: "Investigating",
+    detail: "Check similar cases too.",
+  });
+  for (const s of ["On hold", "No action", "Waiting on client", "Resolved"]) assert.equal(parseDecision(s).state, s);
+});
+
+test("the decision is about an investigation, not regenerating the résumé", () => {
+  const msg = decisionMessage({
+    status: "new",
+    sender_verified: true,
+    description:
+      "probably a other (51%)\n**Email**\n> Hey Tech,\n> Can you regenerate the resume? No job descriptions.\n> private@example.test",
+    desk: { action: "Review" },
+  });
+  assert.match(msg, /missing job descriptions/);
+  assert.match(msg, /51%/);
+  assert.match(msg, /separate decision/);
+  assert.doesNotMatch(msg, /private@/);
+  assert.doesNotMatch(
+    decisionMessage({ status: "new", title: "Case", sender_verified: false, desk: { action: "Check" } }),
+    /`Investigate`/,
+  );
+});
+
+test("only active, authorised, unedited direct replies newer than the prompt and last decision count", async () => {
+  const user = { id: "person", email: "review@test.example", active: true };
+  const base = { id: "good", createdAt: "2026-12-10", body: "Investigate", user };
+  const invalid = [
+    { editedAt: "2026-12-12" },
+    { externalUser: { id: 1 } },
+    { user: { ...user, active: false } },
+    { user: { ...user, id: "app" } },
+    { user: { ...user, email: "other@test.example" } },
+    { createdAt: "2026-12-01" },
+    { body: "Yes" },
+    { user: null },
+  ].map((x) => ({ ...base, createdAt: "2026-12-11", id: "bad", ...x }));
+  const call = async (nodes, state = "Needs decision") =>
+    latestDecision(
+      async (q, v) => {
+        assert.equal(v.id, "root");
+        return {
+          viewer: { id: "app" },
+          comment: { issue: { id: "case", state: { name: state } }, children: { nodes, pageInfo: {} } },
+        };
+      },
+      { linear_id: "case", state: "Needs decision", reviewer_since: "2026-12-02" },
+      { root: "root", opened_at: "2026-12-03" },
+      new Set([user.email]),
+    );
+  assert.equal(await call(invalid), null);
+  assert.equal((await call([base, ...invalid])).id, "good");
+  assert.equal(await call([base], "On hold"), undefined);
+});
+
+const base = process.env.CC_SUPABASE_URL;
+test(
+  "local CGS thread posts once, enforces reviewer identity, applies one decision and reports back",
+  { skip: !base },
+  async (t) => {
+    assert.match(base, /^http:\/\/(localhost|127\.0\.0\.1):/);
+    const key = process.env.CC_SERVICE_KEY;
+    const db = async (path, { method = "GET", body, prefer } = {}) => {
+      const res = await fetch(base + "/rest/v1/" + path, {
+        method,
+        headers: {
+          apikey: key,
+          Authorization: "Bearer " + key,
+          "Content-Type": "application/json",
+          Prefer: prefer ?? "return=representation",
+        },
+        body: JSON.stringify(body),
+      });
+      const text = await res.text();
+      assert.ok(res.ok, path + " " + text);
+      return text && JSON.parse(text);
+    };
+    const insert = async (table, body) => (await db(table, { method: "POST", body }))[0];
+    const stamp = "review" + Date.now();
+    const reviewer = "review@test.example";
+    const team = await insert("teams", {
+      key: stamp,
+      name: stamp,
+      linear_teams: ["CGC"],
+      linear_approvers: [reviewer],
+    });
+    const inbox_id = stamp + "@test.example";
+    t.after(async () => {
+      await db("email_messages?inbox_id=eq." + inbox_id, { method: "DELETE" });
+      await db("tasks?team_id=eq." + team.id, { method: "DELETE" });
+      await db("teams?id=eq." + team.id, { method: "DELETE" });
+    });
+    await insert("support_inboxes", {
+      team_id: team.id,
+      inbox_id,
+      allowed_senders: ["sender@test.example"],
+      named_senders_only: true,
+      linear_team: "CGS",
+      linear_assignee: "waqqas@test.example",
+    });
+    const ref = { source: "email", inbox_id, id: stamp, message_id: stamp };
+    const task = await insert("tasks", {
+      team_id: team.id,
+      title: stamp,
+      kind: "agent",
+      status: "new",
+      external_ref: ref,
+      labels: ["support"],
+    });
+    const ticket = await insert("support_tickets", {
+      task_id: task.id,
+      identifier: "CGS-999",
+      state: "Needs decision",
+      desk: { phase: "Needs decision", action: "Review" },
+    });
+    await insert("email_messages", {
+      task_id: task.id,
+      message_id: stamp,
+      inbox_id,
+      thread_id: stamp,
+      trusted: true,
+      received_at: new Date().toISOString(),
+      from_address: "sender@test.example",
+    });
+    const posts = [],
+      nodes = [];
+    const linear = async (q, v) => {
+      if (q.includes("SupportPost")) {
+        assert.equal(v.input.issueId, ticket.linear_id);
+        assert.equal(v.input.parentId, posts[0]?.id);
+        posts.push(v.input);
+        return { commentCreate: { success: true, comment: { id: v.input.id, createdAt: new Date().toISOString() } } };
+      }
+      assert.equal(v.id, posts[0].id);
+      return {
+        viewer: { id: "app" },
+        comment: {
+          issue: { id: ticket.linear_id, state: { name: "Needs decision" } },
+          children: { nodes, pageInfo: {} },
+        },
+      };
+    };
+    const poll = () => syncConversations(db, linear, new Set(), assert.fail, (...args) => assert.fail(args.join(" ")));
+    await poll();
+    await poll();
+    assert.equal(posts.length, 1);
+    const at = new Date(Date.now() + 1).toISOString();
+    const reply = randomUUID();
+    const params = {
+      p_root: posts[0].id,
+      p_issue: ticket.linear_id,
+      p_at: at,
+      p_reply: reply,
+      p_state: "Investigating",
+      p_detail: "Check similar cases too.",
+    };
+    const rpc = (email) => db("rpc/apply_cgs_comment", { method: "POST", body: { ...params, p_email: email } });
+    assert.equal(await rpc("outsider@test.example"), "ignored");
+    nodes.push({
+      id: reply,
+      createdAt: at,
+      user: { id: "person", email: reviewer, active: true },
+      body: "Investigate. Check similar cases too.",
+    });
+    await poll();
+    await poll();
+    assert.equal(posts.length, 2);
+    assert.equal((await db("tasks?id=eq." + task.id))[0].status, "ready");
+    assert.equal(await rpc(reviewer), "stale");
+    const cs = await db("task_comments?task_id=eq." + task.id);
+    assert.equal(cs.length, 1);
+    assert.match(cs[0].body, /Check similar cases/);
+    assert.ok(cs[0].for_agent);
+    await insert("task_comments", {
+      task_id: task.id,
+      author: "agent",
+      body: "Support summary: Source has missing fields. Check https://example.test/secure-link",
+    });
+    await db("tasks?id=eq." + task.id, { method: "PATCH", body: { kind: "human", status: "ready" } });
+    await poll();
+    await poll();
+    assert.equal(posts.length, 3);
+    assert.match(posts[2].body, /missing fields/);
+    assert.doesNotMatch(posts[2].body, /secure-link/);
+    assert.equal((await db("email_drafts?task_id=eq." + task.id)).length, 0);
+  },
+);
+
+test("a draft check and a separate engineering approval ask different questions", () => {
+  const build = (action) =>
+    decisionMessage(
+      {
+        status: "ready",
+        sender_verified: true,
+        title: "Ticket",
+        desk: { action, stage: "Open", communication: "Draft ready" },
+      },
+      [{ title: "Correct the report", status: "new" }],
+    );
+  assert.match(build("Check whether the missing draft was sent"), /Check Sent in AgentMail/);
+  const approval = build("Review engineering scope in Control Center");
+  assert.match(approval, /Correct the report/);
+  assert.match(approval, /cannot authorise/);
+  assert.doesNotMatch(approval, /`Approve`/);
+});

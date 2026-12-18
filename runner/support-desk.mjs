@@ -117,7 +117,7 @@ export function assessment(row, children, issues, prs, now = Date.now()) {
       row.status === "new"
         ? row.labels.includes("unverified-sender")
           ? "Verify sender before starting"
-          : "Review request and decide whether to start"
+          : "Should I investigate and prepare a draft? Reply Investigate, On hold or No action under the decision comment."
         : approval
           ? "Review engineering scope in Control Center. Set to Ready only if approved"
           : missing
@@ -247,6 +247,11 @@ export function descriptionFor(desk, description, assignee) {
     heading,
     "**Status**  " + desk.phase,
     "**Next action**  " + desk.action,
+    ...(desk.phase === "Needs decision" && !desk.action.includes("decision comment")
+      ? [
+          "**Where to decide**  Reply under Tech Support’s decision comment below. Engineering approval stays in Control Center.",
+        ]
+      : []),
     ...(desk.flags.length ? ["**Queues**  " + desk.flags.join(" · ")] : []),
     "**Owner**  " + (desk.owner === "Support" ? assignee || "Support" : desk.owner),
     "**Engineering**  " + desk.stage,
@@ -449,7 +454,7 @@ export async function reconcileDesk(
       const fallback = desk.phase === "Needs decision" ? "Investigating" : "With engineering";
       const state = board.states.has(desk.phase) ? desk.phase : fallback;
       desk.setup_pending = board.errors;
-      desk.summary_version = 2;
+      desk.summary_version = 3;
       desk.assignee = issue.assignee?.name ?? null;
       const current = new Set(issue.labels.nodes.map((l) => l.id));
       const input = {};
