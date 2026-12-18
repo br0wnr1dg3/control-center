@@ -22,7 +22,7 @@ const SEND_KEY = /CC_AGENTMAIL_SEND_KEY|agentmail send key/;
 // The only allowed callers, each with how many calls it may make.
 const ALLOWED_SENDS = {
   // The exception: a task from a flagged recurring task, from its inbox to its list, once.
-  "runner/send-email.mjs": 1,
+  "runner/send-email.mjs": 2,
   // Not an agent's send: the capture inbox confirming to the owner what their own forward became.
   "mcp/src/email.ts": 1,
 };
@@ -58,7 +58,7 @@ test("the patterns catch the ways of sending", () => {
   assert.ok(sources.some((s) => s.path === "mcp/src/support.ts") && sources.some((s) => s.path === "runner/bin/cc-send-email"), "scans the Worker and the runner's commands");
 });
 
-test("only the flagged-template path calls an AgentMail send endpoint", () => {
+test("only the controlled sender calls an AgentMail send endpoint", () => {
   const callers = Object.fromEntries(
     sources.map((s) => [s.path, count(s.text, SEND_ENDPOINT) + count(s.text, SDK)]).filter(([, n]) => n > 0),
   );
@@ -69,9 +69,9 @@ test("only the flagged-template path calls an AgentMail send endpoint", () => {
   assert.equal(count(email, /\breply\(env, /), 1, "the capture reply is only used to confirm a forward");
 });
 
-test("only the flagged-template path reads the send key, and only cc-send-email runs it", () => {
+test("only the controlled sender reads the send key, and only the CLI and human review import it", () => {
   assert.deepEqual(sources.filter((s) => SEND_KEY.test(s.text)).map((s) => s.path), ["runner/send-email.mjs"]);
-  assert.deepEqual(sources.filter((s) => /send-email\.mjs/.test(s.text)).map((s) => s.path), ["runner/bin/cc-send-email"]);
+  assert.deepEqual(sources.filter((s) => /send-email\.mjs/.test(s.text)).map((s) => s.path), ["runner/bin/cc-send-email", "runner/support-conversation.mjs"]);
   for (const s of sources.filter((s) => s.path.startsWith("mcp/"))) {
     assert.ok(!/send-email|sendEmail|AGENTMAIL_SEND/.test(s.text), `${s.path} must not reach the send path`);
   }

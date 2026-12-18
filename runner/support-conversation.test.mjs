@@ -245,6 +245,76 @@ test(
     assert.match(posts[2].body, /missing fields/);
     assert.doesNotMatch(posts[2].body, /secure-link/);
     assert.equal((await db("email_drafts?task_id=eq." + task.id)).length, 0);
+    const request_at = new Date().toISOString();
+    const request_id = randomUUID();
+    const request = await db("rpc/request_cgs_mail", {
+      method: "POST",
+      body: {
+        p_root: root,
+        p_issue: ticket.linear_id,
+        p_reply: request_id,
+        p_at: request_at,
+        p_email: reviewer,
+        p_detail: "Send email confirming the change",
+      },
+    });
+    assert.equal(request, "applied");
+    const [m] = await db("cgs_mail?request_id=eq." + request_id);
+    const snapshot = { inbox: inbox_id, draft: stamp, recipient: "sender@test.example", body: "Confirmed." };
+    const draft = await insert("email_drafts", {
+      task_id: task.id,
+      inbox_id,
+      thread_id: stamp,
+      in_reply_to: stamp,
+      agentmail_draft_id: stamp,
+      body: snapshot.body,
+    });
+    await db("tasks?id=eq." + task.id, { method: "PATCH", body: { kind: "human", status: "ready" } });
+    const time = new Date().toISOString();
+    const mid = randomUUID();
+    await db("cgs_discussions?root=eq." + root, { method: "PATCH", body: { opened_at: time } });
+    const mailTime = new Date().toISOString();
+    await db("cgs_mail?id=eq." + m.id, {
+      method: "PATCH",
+      body: {
+        snapshot,
+        draft_id: draft.id,
+        prompt_id: mid,
+        prompted_at: time,
+        checked_at: new Date(Date.now() + 10).toISOString(),
+        refresh: false,
+      },
+    });
+    const authorize = (fields = {}) =>
+      db("rpc/claim_cgs_mail", {
+        method: "POST",
+        body: {
+          p_id: m.id,
+          p_issue: ticket.linear_id,
+          p_prompt: mid,
+          p_at: mailTime,
+          p_reply: randomUUID(),
+          p_email: reviewer,
+          p_snapshot: snapshot,
+          ...fields,
+        },
+      });
+    assert.equal(await authorize({ p_email: "waqqas@test.example" }), false);
+    assert.equal(await authorize({ p_snapshot: {} }), false);
+    assert.equal(await authorize({ p_at: time }), false);
+    await insert("email_messages", {
+      message_id: stamp + "new",
+      task_id: task.id,
+      inbox_id,
+      thread_id: stamp,
+      trusted: true,
+      received_at: new Date().toISOString(),
+      from_address: "sender@test.example",
+    });
+    assert.equal(await authorize(), false);
+    await db("email_messages?message_id=eq." + stamp + "new", { method: "DELETE" });
+    assert.equal(await authorize(), true);
+    assert.equal(await authorize(), false);
   },
 );
 
@@ -352,4 +422,69 @@ test("one stale webinar rolls back all five, successful writes get checked", asy
   await swap(client, rows);
   assert.equal(queries.at(-2), "COMMIT");
   assert.match(queries.at(-1), /^SELECT/);
+});
+
+import { mailPreview } from "./support-conversation.mjs";
+import { releaseSupportDraft } from "./send-email.mjs";
+test("mail request previews recipients and requires a separate approval", async () => {
+  const text = "Send email to confirm they've been added";
+  assert.equal(interpretReply(text).mail, true);
+  assert.equal(interpretReply("Please draft an email about the change").mail, true);
+  assert.equal(interpretReply("Don't send email").mail, undefined);
+  const m = { request_at: "2026-12-02", prompted_at: "2026-12-03", prompt_id: "id" };
+  const user = { id: "u", active: true, email: "u" };
+  const a = { user, id: "a", body: text, createdAt: m.request_at };
+  const b = { user, id: "b", body: "Approve", createdAt: "2026-12-04" };
+  const check = (nodes) =>
+    latestDecision(
+      async () => ({
+        viewer: { id: "bot" },
+        comment: { issue: { id: "i", state: { name: "Reply ready" } }, children: { nodes, pageInfo: {} } },
+      }),
+      { linear_id: "i", state: "Reply ready", reviewer_since: "2026-12-01" },
+      { opened_at: m.prompted_at },
+      new Set(["u"]),
+      null,
+      m,
+    );
+  assert.equal((await check([a, b])).mailValid, true);
+  assert.equal((await check([{ ...a, editedAt: "2026-12-03" }, b])).mailValid, false);
+  const s = {
+    inbox: "support@example.org",
+    recipient: "a@example.org",
+    cc: ["b@example.org"],
+    subject: "Subject",
+    body: "Done.",
+  };
+  assert.match(mailPreview(s), /Cc: b@example.org/);
+  assert.equal(mailPreview({ ...s, body: "password is ..." }), undefined);
+});
+test("approved draft with a changed version never leaves the inbox, send is claimed once", async () => {
+  const snapshot = { inbox: "support@example.org", draft: "draft", version: "v1", body: "Done." };
+  let version = "v2",
+    count = 0,
+    locked = false;
+  const db = async (path, opts) =>
+    opts?.method === "PATCH" ? (locked ? [] : ((locked = true), [{}])) : [{ claimed_at: "today", snapshot }];
+  const send = () =>
+    releaseSupportDraft(
+      db,
+      "id",
+      "approval",
+      { sendKey: "fake", agentMailUrl: "https://example.test" },
+      async (url, opts) => {
+        if (opts.method === "POST") {
+          count++;
+          assert.match(url, /drafts\/draft\/send$/);
+          return Response.json({ message_id: "ok" });
+        }
+        return Response.json({ draft_id: "draft", updated_at: version, text: "Done." });
+      },
+    );
+  assert.equal(await send(), "blocked");
+  assert.equal(count, 0);
+  version = "v1";
+  assert.equal(await send(), "sent");
+  await send();
+  assert.equal(count, 1);
 });

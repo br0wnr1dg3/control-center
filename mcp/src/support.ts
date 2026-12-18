@@ -453,12 +453,16 @@ export async function handleSupportSent(env: EmailEnv, send: { inbox_id: string;
     .select("id,in_reply_to,follow_up");
   await db.from("task_events").insert({ task_id: task.id, kind: "note", body: `reply sent from the inbox (${send.message_id})`, actor: "email" });
 
+  const recorded = !sent?.length ? await db.from("email_drafts").select("follow_up").eq("task_id",task.id)
+    .eq("sent_message_id",send.message_id).maybeSingle() : null;
   const answered = sent?.[0]?.in_reply_to ?? (task.external_ref.message_id as string | undefined);
   if (answered) await labelMessage(env, inbox.inbox_id, answered, ["replied"], ["drafted"]);
   // A question or request handed back for review has nothing left once its reply is sent. A bug may
   // still have a pull request to see through, so that one stays open for a person to close. So does a
   // thread whose reply promised something (follow_up): closing it is how a person says that got done.
-  if (task.kind === "human" && task.status === "ready" && !(task.labels ?? []).includes("bug") && !sent?.[0]?.follow_up) {
+  const pendingWork = inbox.linear_team === "CGS" ? await db.from("tasks").select("id").eq("parent_id",task.id)
+    .not("status","in","(done,cancelled)").limit(1) : null;
+  if (!pendingWork?.error && !pendingWork?.data?.length && task.kind === "human" && task.status === "ready" && !(task.labels ?? []).includes("bug") && !recorded?.error && !recorded?.data?.follow_up && !sent?.[0]?.follow_up) {
     await db.from("tasks").update({ status: "done", completed_at: new Date().toISOString() }).eq("id", task.id);
     await db.from("task_events").insert({ task_id: task.id, kind: "status", body: "done: the reply was sent", actor: "email" });
   }
@@ -641,4 +645,68 @@ async function copyAttachments(env: EmailEnv, db: SupabaseClient, taskId: number
     }
   }
   return stored;
+}
+
+// Read-only preflight for a Linear review. The sole replacement path repairs a
+// pre-existing stale draft after an operator-provisioned, verified change.
+export async function checkMailReviews(env: EmailEnv) {
+  const db = database(env);
+  const {data: reviews,error}=await db.from("cgs_mail").select("*").eq("refresh",true).eq("reported",false)
+    .is("claimed_at",null).order("request_at",{ascending:false}).limit(4);
+  if(error) throw error;
+  for (const m of reviews ?? []) {
+    const save=async(fields:Record<string,unknown>)=>{
+      const {error}=await db.from("cgs_mail").update({...fields,checked_at:new Date().toISOString(),refresh:false})
+        .eq("id",m.id).is("claimed_at",null).eq("refresh",true);
+      if(error) throw error;
+    };
+    const stop=()=>save({problem:"Review the latest draft and recipients in AgentMail."});
+    const {data:d}=await db.from("cgs_discussions").select("*").eq("root",m.root).single();
+    if(!d) {await stop();continue;}
+    const {data:t}=await db.from("support_threads").select("*").eq("task_id",d.task_id).eq("linear_team","CGS").single();
+    if(!t || t.message_id!==d.message_id || ["On hold","Waiting on client","Resolved","No action"].includes(t.state)
+       || Date.parse(t.reviewer_since)>Date.parse(m.request_at)) {await stop();continue;}
+    if(t.kind!=="human" || t.status!=="ready" || t.reviewer_state || t.state==="Investigating"){
+      if(Date.now()-Date.parse(m.request_at)>3600000) await stop();
+      continue;
+    }
+    const {data:e}=await db.from("email_drafts").select("*").eq("task_id",d.task_id).eq("status","draft").single();
+    const {data:a}=await db.from("email_messages").select("*").eq("task_id",d.task_id).eq("message_id",d.message_id).eq("trusted",true).single();
+    const {data:v}=await db.from("support_sender_review").select("*").eq("task_id",d.task_id).single();
+    if(!e || !v?.sender_verified || v.blocked_draft || !a || e.inbox_id!==a.inbox_id || e.thread_id!==a.thread_id ||
+       e.in_reply_to!==d.message_id || !e.agentmail_draft_id || (m.draft_id && m.draft_id!==e.id) ||
+       (m.request_id && Date.parse(e.created_at)<Date.parse(m.request_at))) {await stop();continue;}
+    const url=agentMail(env)+"/inboxes/"+encodeURIComponent(e.inbox_id)+"/drafts/"+encodeURIComponent(e.agentmail_draft_id);
+    const headers={Authorization:"Bearer "+apiKey(env),"Content-Type":"application/json"};
+    const read=async()=>{
+      const r=await fetch(url,{headers,signal:AbortSignal.timeout(6000)});
+      if(!r.ok) return null;
+      return await r.json() as {text?:string; subject?:string; in_reply_to?:string; to?:string[];cc?:string[];
+        bcc?:string[];html?:string;attachments?:unknown[];send_status?:string;forward_of?:string;updated_at?:string;reply_to?:string[]};
+    };
+    const live=await read();
+    if(!live || live.in_reply_to!==d.message_id || live.to?.length!==1 || senderAddress(live.to[0])!==a.from_address.toLowerCase()
+       || live.bcc?.length || live.html || live.attachments?.length || live.send_status || live.forward_of || live.reply_to?.length){
+      await stop();continue;
+    }
+    if(m.replacement && !m.request_id && !m.snapshot && m.draft_id===e.id){
+      const {data:p}=await db.from("cgs_proposals").select("outcome").eq("root",d.root).eq("outcome","verified").single();
+      if(!p || (live.text!==e.body && live.text!==m.replacement)){await stop();continue;}
+      if(live.text!==m.replacement){
+        const r=await fetch(url,{method:"PATCH",headers,body:JSON.stringify({text:m.replacement}),signal:AbortSignal.timeout(6000)});
+        if(!r.ok){await stop();continue;}
+        // Re-read all fields on the next pass, including any intervening edits.
+        continue;
+      }
+      const {data:updated}=await db.from("email_drafts").update({body:m.replacement,follow_up:false,awaits_reply:false})
+        .eq("id",e.id).eq("status","draft").eq("id",m.draft_id).select("id").single();
+      if(!updated){await stop();continue;}
+      e.body=m.replacement;
+    }
+    if(!live.text || live.text.replace(/\r\n/g,"\n").trim()!==e.body.trim() || !live.updated_at){await stop();continue;}
+    const snapshot={inbox:e.inbox_id,draft:e.agentmail_draft_id,body:e.body,recipient:a.from_address.toLowerCase(),
+      cc:(live.cc??[]).map(senderAddress),subject:live.subject??a.subject,version:live.updated_at};
+    if(m.snapshot && Object.entries(snapshot).some(([k,val])=>JSON.stringify(val)!==JSON.stringify(m.snapshot[k]))){await stop();continue;}
+    await save({snapshot,draft_id:e.id});
+  }
 }

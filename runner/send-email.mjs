@@ -1,6 +1,6 @@
 // The one way anything here sends email: a task made by a recurring task the owner has let send email
 // (recurring_tasks.may_send_email, set only from the app) sends from that template's AgentMail inbox to
-// addresses on its list, once. Everything else stays drafts-only. bin/cc-send-email is the command line.
+// addresses on its list, once. CGS draft release below requires a separate, direct human approval. bin/cc-send-email is the command line.
 //
 // The key that can send (CC_AGENTMAIL_SEND_KEY, or the Keychain item "control-center agentmail send key", account
 // control-center) lives only on the runner machine; the Worker's AgentMail keys can't send.
@@ -154,4 +154,38 @@ export async function sendEmail(message, config = settings()) {
   }
   await db(`email_sends?id=eq.${claim.id}`, { method: "PATCH", body: { message_id: sent.message_id, sent_at: new Date().toISOString() } });
   return { task: permit.task.id, from: permit.from, to: recipients, subject: body.subject, message_id: sent.message_id, thread_id: sent.thread_id };
+}
+
+// A human-approved CGS draft is separate from the CLI. No caller supplies a URL,
+// body or recipients. Reload the claimed row and check the live version just before send.
+export async function releaseSupportDraft(db, id, approval, config = settings(), request = fetch) {
+  const [m] = await db("cgs_mail?id=eq."+id+"&approval_id=eq."+approval+"&result=is.null&reported=is.false");
+  if (!m?.claimed_at || !config.sendKey || !m.snapshot) return "blocked";
+  const s = m.snapshot;
+  if(!await canReviewSupportDraft(s,config,request))return "blocked";
+  const headers = {Authorization: "Bearer "+config.sendKey,"Content-Type":"application/json"};
+  const [locked] = await db("cgs_mail?id=eq."+id+"&approval_id=eq."+approval+"&result=is.null&reported=is.false",
+    {method:"PATCH",body:{result:"sending"}});
+  if(!locked) return "blocked";
+  const res = await request(`${config.agentMailUrl}/inboxes/${encodeURIComponent(s.inbox)}/drafts/${encodeURIComponent(s.draft)}/send`,
+    {method:"POST",headers,body:"{}",signal:AbortSignal.timeout(12000)});
+  if (!res.ok) return "uncertain";
+  const sent = await res.json();
+  if(!sent.message_id) return "uncertain";
+  await db("email_drafts?id=eq."+m.draft_id+"&status=eq.draft", {method:"PATCH",body:{
+    status:"sent",sent_by:"agentmail",sent_at:new Date().toISOString(),sent_message_id:sent.message_id
+  }});
+  return "sent";
+}
+
+export async function canReviewSupportDraft(s,config=settings(),request=fetch){
+  if(!config.sendKey)return false;
+  const url = `${config.agentMailUrl}/inboxes/${encodeURIComponent(s.inbox)}/drafts/${encodeURIComponent(s.draft)}`;
+  const headers = {Authorization: "Bearer "+config.sendKey,"Content-Type":"application/json"};
+  const current = await request(url,{headers,signal:AbortSignal.timeout(6000)});
+  if(!current.ok) return false;
+  const live = await current.json();
+  if(live.updated_at!==s.version || live.draft_id!==s.draft || live.send_status ||
+     live.text?.replace(/\r\n/g,"\n").trim()!==s.body.trim()) return false;
+  return true;
 }
