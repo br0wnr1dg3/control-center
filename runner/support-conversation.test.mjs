@@ -52,7 +52,6 @@ test("only active, authorised, unedited direct replies newer than the prompt and
     { user: { ...user, id: "app" } },
     { user: { ...user, email: "other@test.example" } },
     { createdAt: "2026-12-01" },
-    { body: "Yes" },
     { user: null },
   ].map((x) => ({ ...base, createdAt: "2026-12-11", id: "bad", ...x }));
   const call = async (nodes, state = "Needs decision") =>
@@ -164,6 +163,49 @@ test(
     await poll();
     await poll();
     assert.equal(posts.length, 1);
+    // Exercise a single-use approval against the local database.
+    const work = await insert("tasks", {
+      team_id: team.id,
+      title: "Check",
+      parent_id: task.id,
+      kind: "human",
+      status: "ready",
+      description: "test",
+    });
+    const plan = { source: "098f6bcd4621d373cade4e832627b4f6" };
+    await db("tasks?id=eq." + task.id, { method: "PATCH", body: { kind: "human", status: "ready" } });
+    const root = posts[0].id;
+    const prompt = randomUUID();
+    const prompted_at = new Date().toISOString();
+    await db("cgs_discussions?root=eq." + root, { method: "PATCH", body: { opened_at: prompted_at } });
+    await insert("cgs_proposals", {
+      root,
+      work_id: work.id,
+      plan,
+      prompt_id: prompt,
+      prompted_at,
+      request_id: randomUUID(),
+    });
+    const claim = (fields = {}) =>
+      db("rpc/claim_cgs_proposal", {
+        method: "POST",
+        body: {
+          p_root: root,
+          p_issue: ticket.linear_id,
+          p_prompt: prompt,
+          p_reply: randomUUID(),
+          p_at: new Date(Date.now() + 1).toISOString(),
+          p_email: reviewer,
+          p_plan: plan,
+          ...fields,
+        },
+      });
+    assert.equal(await claim({ p_email: "waqqas@test.example" }), false);
+    assert.equal(await claim({ p_at: prompted_at }), false);
+    assert.equal(await claim({ p_plan: {} }), false);
+    assert.equal(await claim(), true);
+    assert.equal(await claim(), false);
+    await db("cgs_proposals?root=eq." + root, { method: "PATCH", body: { reported: true } });
     const at = new Date(Date.now() + 1).toISOString();
     const reply = randomUUID();
     const params = {
@@ -222,4 +264,92 @@ test("a draft check and a separate engineering approval ask different questions"
   assert.match(approval, /Correct the report/);
   assert.match(approval, /cannot authorise/);
   assert.doesNotMatch(approval, /`Approve`/);
+});
+
+import { interpretReply, respond } from "./support-conversation.mjs";
+import { swap, proposalText } from "./support-webinars.mjs";
+
+test("ordinary requests are read-only or get clarification, only a scoped proposal accepts Approve", async () => {
+  const body = "Can you update the links in the database?";
+  assert.equal(interpretReply(body, true).intent, "request");
+  assert.equal(interpretReply(body, false).intent, "clarify");
+  for (const s of ["Yes", "Approve!", "Approve if ready", "Please send it", "> Approve"])
+    assert.equal(interpretReply(s, true).intent, "clarify");
+  assert.equal(interpretReply("Can you check if this is live?").state, "Investigating");
+  const user = { id: "u", email: "u", active: true };
+  const req = { id: "a", createdAt: "2026-12-02", user, body };
+  const approval = { id: "b", createdAt: "2026-12-04", user, body: "Approve" };
+  const row = {
+    state: "Needs decision",
+    sender_verified: true,
+    linear_id: "i",
+    reviewer_since: "2026-11-30",
+    desk: { action: "Review" },
+  };
+  const thread = { root: "r", opened_at: "2026-12-03" };
+  const p = {
+    request_id: "a",
+    root: "r",
+    prompt_id: "prompt",
+    prompted_at: thread.opened_at,
+    plan: { type: "webinars", rows: [] },
+  };
+  const read = (nodes) =>
+    latestDecision(
+      async () => ({
+        viewer: { id: "bot" },
+        comment: { issue: { id: "i", state: { name: row.state } }, children: { nodes, pageInfo: {} } },
+      }),
+      row,
+      thread,
+      new Set(["u"]),
+      p,
+    );
+  assert.equal((await read([approval])).valid, false);
+  assert.equal((await read([{ ...req, editedAt: "2026-12-03" }, approval])).valid, false);
+  assert.equal(
+    (await read([req, { ...req, id: "c", body: "stop", createdAt: "2026-12-03T01:00Z" }, approval])).valid,
+    false,
+  );
+  const cmd = await read([approval, req]);
+  assert.equal(cmd.valid, true);
+  let calls = 0,
+    posts = [];
+  const linear = async (q, v) =>
+    q.includes("ApprovalPrompt")
+      ? { comment: { parent: { id: "r" }, issue: { id: "i" }, body: proposalText(p.plan) } }
+      : (posts.push(v.input.body), { commentCreate: { success: true, comment: v.input } });
+  await respond(
+    async (path) => path.startsWith("rpc/"),
+    linear,
+    row,
+    thread,
+    p,
+    cmd,
+    async () => calls++,
+  );
+  assert.equal(calls, 1);
+  assert.match(posts[0], /Updated and verified/);
+});
+test("one stale webinar rolls back all five, successful writes get checked", async () => {
+  const rows = Array.from({ length: 5 }, (_, id) => ({
+    id,
+    url: "https://video.pictory.ai/embed/" + id,
+    old: "https://central.pictory.ai/" + id,
+  }));
+  let queries = [],
+    stale = true;
+  const client = {
+    query: async (sql, args) => {
+      queries.push(sql);
+      return { rowCount: stale && args?.[1] === 4 ? 0 : 1, rows: rows.map((r) => ({ id: r.id, embed_url: r.url })) };
+    },
+  };
+  await assert.rejects(swap(client, rows), /changed/);
+  assert.equal(queries.at(-1), "ROLLBACK");
+  assert.ok(!queries.includes("COMMIT"));
+  stale = false;
+  await swap(client, rows);
+  assert.equal(queries.at(-2), "COMMIT");
+  assert.match(queries.at(-1), /^SELECT/);
 });
