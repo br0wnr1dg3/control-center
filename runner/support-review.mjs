@@ -1,6 +1,10 @@
 // A workflow edit on a CGS support issue is a reviewer instruction. A PR's
 // status, a label, an issue comment or an edit by this app never grants approval.
 const controls = {
+  New: ["Support", "Review the request and reply Investigate to start a read-only check."],
+  Testing: ["Waqqas", "Verify the change and record the result here."],
+  "Needs review": ["Support", "Review the next step below."],
+  "In progress": ["Support", "Confirm the owner and report progress here."],
   Investigating: ["Runner", "Investigate the latest request. Engineering work requires separate approval."],
   "On hold": ["Support", "Paused. Move to Investigating to resume, even if a new reply arrives."],
   "Waiting on client": ["Customer", "Resume on a verified reply or move to Investigating."],
@@ -22,7 +26,11 @@ export function reviewerDesk(row, desk) {
     phase: mode,
     owner: stale ? "Support" : owner,
     action: stale ? "Check runner progress" : active ? "Read-only investigation in progress" : action,
-    flags: stale ? ["Needs action", "Stuck"] : [],
+    flags: stale
+      ? ["Needs action", "Stuck"]
+      : ["Testing", "New", "Needs review"].includes(mode)
+        ? ["Needs action"]
+        : [],
     communication: row.drafted_at
       ? "Existing draft retained for review"
       : row.answered
@@ -72,21 +80,50 @@ export const reviewQuery = `query SupportReview($id:String!,$after:String){
 // Linear doesn't guarantee history order. Only the latest actual change of
 // state matters. A failed lookup must leave the reviewer's selection untouched.
 export async function readReview(db, linear, row, issue, interrupt) {
-  const state = canonical(issue.state.name);
-  if (!state || issue.state.name.toLowerCase() === row.state?.toLowerCase()) return;
+  let state =
+    canonical(issue.state.name) ??
+    {
+      "In testing": "Testing",
+      "Needs decision": "Needs review",
+      "In development": "In progress",
+      "Waiting on customer": "Waiting on client",
+      "Reply ready": "Needs review",
+      "With engineering": "In progress",
+    }[issue.state.name];
+  const same = issue.state.name.toLowerCase() === row.state?.toLowerCase();
+  const restore =
+    (same || row.state === "Needs decision") &&
+    row.desk?.summary_version === 3 && row.reviewer_since &&
+    !row.reviewer_state &&
+    state === "Needs review";
+  if (!state || (same && !restore)) return;
   let latest,
+    human,
     after = null;
   do {
     const data = await linear(reviewQuery, { id: row.linear_id, after });
     if (data.issue.state.name !== issue.state.name) return "retry";
     const history = data.issue.history;
     for (const change of history.nodes) {
+      if (
+        change.toState &&
+        change.actor?.id &&
+        change.actor.id !== data.viewer.id &&
+        (!human || Date.parse(change.createdAt) > Date.parse(human.createdAt))
+      )
+        human = change;
       if (change.toState && (!latest || Date.parse(change.createdAt) > Date.parse(latest.createdAt)))
         latest = { ...change, own: change.actor?.id === data.viewer.id };
     }
     after = history.pageInfo.hasNextPage ? history.pageInfo.endCursor : null;
   } while (after);
-  if (!latest || latest.toState.name !== issue.state.name) return "retry";
+  if (restore) {
+    if (!human || !["In testing", "Testing"].includes(human.toState.name) || !(latest?.own || !latest?.actor?.id))
+      return;
+    latest = human;
+    state = "Testing";
+  }
+  if (!restore && (!latest || latest.toState.name !== issue.state.name)) return "retry";
   if (latest.own || !latest.actor?.id || Date.parse(latest.createdAt) <= Date.parse(row.reviewer_since)) return;
   const result = await db("rpc/apply_cgs_review", {
     method: "POST",

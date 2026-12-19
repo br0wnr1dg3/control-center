@@ -1,3 +1,4 @@
+import { reviewCases } from "./cgs";
 import OAuthProvider, { type ConsentDescription, type OAuthHelpers } from "@cloudflare/workers-oauth-provider";
 import { createMcpHandler } from "agents/mcp/server";
 import { env } from "cloudflare:workers";
@@ -147,8 +148,9 @@ export default {
     }
   },
   // Awaited rather than waitUntil, so a failed run shows as failed in the cron's event log.
-  scheduled: async (event, env) => {
+  scheduled: async (event, env, ctx) => {
     // Slack's failures are its own: they mustn't make the webhook run look failed, or hold it up.
+    ctx.waitUntil(reviewCases(env as EmailEnv).catch(()=>console.error("CGS review queue unavailable")));
     await checkMailReviews(env as EmailEnv).catch(() => console.error("CGS mail review check failed"));
     if (new Date(event.scheduledTime).getUTCMinutes() % 15 === 0) {
       await checkSupportDrafts(env as EmailEnv).catch(err => console.error("support draft check:",err.message));

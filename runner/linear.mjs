@@ -445,7 +445,8 @@ export async function syncSupportTickets(db, log = () => {}, retry = false) {
   for (const row of todo) {
     try {
       const team = await teamOf(row.team);
-      const stateId = team.states.nodes.find((s) => sameName(s.name, row.desired))?.id;
+      const initial = row.team==="CGS" && !["Resolved","No action"].includes(row.desired) ? "New" : row.desired;
+      const stateId = team.states.nodes.find((s) => sameName(s.name, initial))?.id ?? (row.team==="CGS" ? team.states.nodes.find(s=>sameName(s.name,"Needs review"))?.id : null);
       if (!stateId) throw new Error(`Linear team ${row.team} has no status "${row.desired}"`);
 
       if (!row.identifier) {
@@ -465,7 +466,7 @@ export async function syncSupportTickets(db, log = () => {}, retry = false) {
           if (!issue) throw err;
           await linear(ISSUE_UPDATE, { id: row.linear_id, input: { stateId } });
         }
-        await save(row, { identifier: issue.identifier, url: issue.url, state: row.desired });
+        await save(row, { identifier: issue.identifier, url: issue.url, state: initial });
         await taskNote(db, row.task_id, "note", `support ticket ${issue.identifier} opened in Linear (${row.desired})`);
         log(`linear: opened support ticket ${issue.identifier} for CC-${row.task_id}`);
       } else if (row.team !== "CGS" && row.state !== row.desired) {

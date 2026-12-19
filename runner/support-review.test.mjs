@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { changedSupport, readReview } from "./support-review.mjs";
@@ -40,14 +41,14 @@ test(
   async (t) => {
     assert.match(base, /^http:\/\/(localhost|127\.0\.0\.1):/);
     const key = process.env.CC_SERVICE_KEY;
-    const db = async (path, { method = "GET", body } = {}) => {
+    const db = async (path, { method = "GET", body, prefer } = {}) => {
       const res = await fetch(base + "/rest/v1/" + path, {
         method,
         headers: {
           apikey: key,
           Authorization: "Bearer " + key,
           "Content-Type": "application/json",
-          Prefer: "return=representation",
+          Prefer: prefer ?? "return=representation",
         },
         body: JSON.stringify(body),
       });
@@ -184,7 +185,7 @@ test(
     await reply("a");
     assert.equal((await current()).kind, "human");
     assert.equal((await current()).message_id, ref.message_id);
-    assert.equal((await move("In testing")).state, "On hold");
+    assert.equal((await move("In testing")).reviewer_state, "Testing");
     assert.equal((await move("Waiting on client")).state, "Waiting on client");
     await reply("b");
     assert.equal((await current()).kind, "agent");
@@ -208,6 +209,40 @@ test(
     await db("email_messages?message_id=eq." + stamp + "c", { method: "PATCH", body: { trusted: false } });
     assert.equal((await move("Investigating")).kind, "human");
     assert.equal((await current()).reviewer_state, "On hold");
+    // A fresh owner instruction can approve one specific unmodified proposal.
+    await db("email_messages?message_id=eq." + stamp + "c", { method: "PATCH", body: { trusted: true } });
+    await move("Needs decision");
+    const [updated] = await db("tasks?id=eq." + child.id, {
+      method: "PATCH",
+      body: { external_ref: { source: "linear", id: "CGC-123", linear_id: randomUUID() } },
+    });
+    await db("teams?id=eq." + team.id, { method: "PATCH", body: { linear_approvers: ["owner@test.example"] } });
+    const root = randomUUID();
+    await insert("cgs_discussions", {
+      root,
+      task_id: task.id,
+      message_id: stamp + "c",
+      opened_at: new Date(when).toISOString(),
+      prompt_key: "Review",
+    });
+    const params = {
+      p_root: root,
+      p_issue: ticket.linear_id,
+      p_reply: randomUUID(),
+      p_at: new Date(when + 10).toISOString(),
+      p_email: "owner@test.example",
+      p_work: child.id,
+      p_ticket: "CGC-123",
+      p_version: updated.updated_at,
+      p_decision: "approve",
+    };
+    const decide = (patch = {}) => db("rpc/decide_cgs_work", { method: "POST", body: { ...params, ...patch } });
+    assert.equal(await decide({ p_email: "other@test.example" }), "blocked");
+    assert.equal(await decide({ p_ticket: "CGC-125" }), "blocked");
+    assert.equal(await decide({ p_version: "2001-01-01" }), "blocked");
+    assert.equal(await decide(), "approve");
+    assert.equal(await decide({ p_reply: randomUUID() }), "blocked");
+    assert.equal((await db("tasks?id=eq." + child.id))[0].status, "ready");
   },
 );
 

@@ -1,3 +1,4 @@
+import { reviewPhase, waitingPhase } from "./support-summary.mjs";
 import { releaseSupportDraft, canReviewSupportDraft } from "./send-email.mjs";
 import { executePlan, proposalText } from "./support-webinars.mjs";
 import { createHash } from "node:crypto";
@@ -64,6 +65,31 @@ function request(row) {
 export function decisionMessage(row, tasks = []) {
   const desk = row.desk;
   const action = desk.action;
+  if (desk.summary_version >= 4) {
+    const choices =
+      desk.engineering?.length && !desk.restriction
+        ? desk.engineering
+            .map(
+              (e) =>
+                "Chris can reply `Approve " +
+                e.ticket +
+                "` to queue this work or `Decline " +
+                e.ticket +
+                "` to cancel the proposed task.",
+            )
+            .join("\n")
+        : desk.restriction
+          ? desk.restriction
+          : "Ask a question, tell me what changed, or reply `Draft an email` with the details. I’ll show the recipients and text before sending.";
+    return [
+      "**Tech Support · " + desk.owner + "**",
+      action,
+      choices,
+      "Reply in this thread. Status changes alone never approve work or email.",
+    ]
+      .filter((x, i, a) => a.indexOf(x) === i)
+      .join("\n\n");
+  }
   let question = "What should happen next?",
     context = plain(row.title),
     recommendation = action;
@@ -165,6 +191,8 @@ export function interpretReply(body, offered) {
   const text = body.trim();
   const explicit = parseDecision(text);
   if (explicit) return explicit;
+  const work = /^(approve|decline) (CGC-\d+)$/i.exec(text);
+  if (work) return { intent: "engineering", ticket: work[2].toUpperCase(), decision: work[1].toLowerCase() };
   if (/^approve$/i.test(text)) return { intent: "approve" };
   const ask = text.replace(/^(?:(?:can|could|would|will) you |please )+/i, "");
   if (
@@ -211,11 +239,7 @@ export async function latestDecision(linear, row, thread, reviewers, proposal, m
       )
         continue;
       const cmd = interpretReply(c.body, proposal && !proposal.approval_id);
-      if (
-        cmd.state === "Investigating" &&
-        !parseDecision(c.body) &&
-        ["On hold", "Waiting on client"].includes(row.state)
-      ) {
+      if (cmd.state === "Investigating" && !parseDecision(c.body) && waitingPhase(row.state)) {
         delete cmd.state;
         cmd.intent = "clarify";
       }
@@ -245,6 +269,16 @@ export async function latestDecision(linear, row, thread, reviewers, proposal, m
       interpretReply(prior.body, false).mail === true &&
       Date.parse(prior.createdAt) < Date.parse(mail.prompted_at) &&
       latest.at > Date.parse(mail.prompted_at);
+  }
+  if (latest && row.desk?.summary_version >= 4) {
+    const raw = history.find((c) => c.id === latest.id).body.trim();
+    if (!parseDecision(raw) && !["approve", "request", "engineering"].includes(latest.intent) && !latest.mail) {
+      latest.question = raw.slice(0, 2000);
+      latest.history = history
+        .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt))
+        .slice(-10)
+        .map((c) => plain(c.body, 450));
+    }
   }
   return latest;
 }
@@ -336,7 +370,7 @@ export async function respond(db, linear, row, thread, p, cmd, execute = execute
   const eligible =
     p?.plan.type === "webinars" &&
     !p.approval_id &&
-    row.state === "Needs decision" &&
+    reviewPhase(row.state) &&
     !row.reviewer_state &&
     row.sender_verified &&
     !row.blocked_draft;
@@ -384,7 +418,7 @@ export async function respond(db, linear, row, thread, p, cmd, execute = execute
       return;
     }
   }
-  const hint = ["On hold", "Waiting on client"].includes(row.state)
+  const hint = waitingPhase(row.state)
     ? "This case is paused. Reply `Investigate` to resume."
     : eligible
       ? "Ask me to ‘update the links’ for a new approval request."
@@ -549,7 +583,7 @@ export async function syncConversations(db, linear, changed, interrupt, log) {
   const active = rows.filter(
     (r) =>
       r.desk &&
-      (["Needs decision", "Reply ready"].includes(r.state) ||
+      (reviewPhase(r.state) ||
         threads.some(
           (t) =>
             t.task_id === r.task_id &&
@@ -561,7 +595,11 @@ export async function syncConversations(db, linear, changed, interrupt, log) {
   const ids = active.map((r) => r.task_id).join(",");
   const checks = await db("support_sender_review?task_id=in.(" + ids + ")");
   const tasks = await db(
-    "tasks?or=(id.in.(" + ids + "),parent_id.in.(" + ids + "))&select=id,parent_id,question,title,status,kind",
+    "tasks?or=(id.in.(" +
+      ids +
+      "),parent_id.in.(" +
+      ids +
+      "))&select=id,parent_id,question,title,status,kind,external_ref,updated_at",
   );
   let checked = 0;
   for (const row of active) {
@@ -590,9 +628,8 @@ export async function syncConversations(db, linear, changed, interrupt, log) {
       const children = tasks.filter((t) => t.parent_id === row.task_id);
       if (!thread) {
         if (
-          !["Needs decision", "Reply ready"].includes(row.state) ||
-          row.desk.phase !== row.state ||
-          row.reviewer_state ||
+          (!reviewPhase(row.state) && row.desk.summary_version !== 4) ||
+          (row.desk.summary_version !== 4 && (row.desk.phase !== row.state || row.reviewer_state)) ||
           !row.message_id
         )
           continue;
@@ -621,22 +658,92 @@ export async function syncConversations(db, linear, changed, interrupt, log) {
       const cmd = await latestDecision(linear, row, thread, reviewers, proposal, mail);
       if (cmd === undefined) continue;
       if (mail && (await emailReview(db, linear, row, thread, mail, cmd))) {
+        if (cmd || (!mail.prompt_id && !mail.refresh)) changed.add(row.linear_id);
         checked++;
         continue;
       }
       checked++;
       if (
         !cmd &&
-        row.status !== "new" &&
-        row.state === "Needs decision" &&
+        (row.status !== "new" || row.desk.summary_version === 4) &&
+        reviewPhase(row.state) &&
         row.desk.action !== thread.prompt_key &&
-        !row.reviewer_state
+        (!row.reviewer_state || row.reviewer_state === "Needs review")
       ) {
         const key = idFor("follow", thread.root, thread.prompt_key, row.desk.action, thread.reply_id);
         const posted = await post(linear, row.linear_id, key, decisionMessage(row, children), thread.root);
         await patch(db, thread, { opened_at: posted.createdAt, prompt_key: row.desk.action });
       }
       if (!cmd) continue;
+      if (cmd.intent === "engineering") {
+        const offer = row.desk.engineering?.find((e) => e.ticket === cmd.ticket);
+        const work = children.find((t) => t.external_ref?.id === cmd.ticket);
+        let outcome = "blocked";
+        if (offer && work && offer.version === work.updated_at && thread.prompt_key === row.desk.action) {
+          const { issue } = await linear("query WorkState($id:String!){issue(id:$id){identifier state{type}}}", {
+            id: work.external_ref.linear_id,
+          });
+          if (issue?.identifier === cmd.ticket && ["backlog", "unstarted", "triage"].includes(issue.state.type)) {
+            outcome = await db("rpc/decide_cgs_work", {
+              method: "POST",
+              body: {
+                p_root: thread.root,
+                p_issue: row.linear_id,
+                p_reply: cmd.id,
+                p_at: cmd.date,
+                p_email: cmd.email,
+                p_work: work.id,
+                p_ticket: cmd.ticket,
+                p_version: offer.version,
+                p_decision: cmd.decision,
+              },
+            });
+          }
+        }
+        const reply =
+          outcome === "approve"
+            ? "Approved and queued. I’ll track the engineering ticket here."
+            : outcome === "decline"
+              ? "Proposed task cancelled. Check the draft before replying."
+              : "No change. Chris must approve the current proposal by ticket number. Check for newer work or a paused case.";
+        await post(linear, row.linear_id, idFor("eng", cmd.id), "**" + cmd.ticket + "** · " + reply, thread.root);
+        await patch(db, thread, { opened_at: cmd.date });
+        changed.add(row.linear_id);
+        continue;
+      }
+      if (cmd.question) {
+        const [job] = await db("cgs_questions?reply=eq." + cmd.id + "&select=answer,created_at");
+        if (!job) {
+          await db("cgs_questions?on_conflict=reply", {
+            method: "POST",
+            prefer: "resolution=ignore-duplicates,return=minimal",
+            body: { reply: cmd.id, root: thread.root, question: cmd.question, history: cmd.history },
+          });
+          continue;
+        }
+        if (!job.answer && Date.now() - Date.parse(job.created_at) < 180000) continue;
+        const route = job.answer?.route;
+        const allowed = !waitingPhase(row.state) && row.sender_verified && !row.blocked_draft;
+        if (
+          allowed &&
+          (route === "draft" || route === "check") &&
+          !["Testing", "In progress"].includes(row.reviewer_state)
+        ) {
+          cmd.intent = undefined;
+          cmd.state = "Investigating";
+          cmd.mail = route === "draft";
+          cmd.detail = cmd.question;
+        } else {
+          const message = job.answer?.response || "I couldn’t verify that. Reply `Investigate` for a fresh check.";
+          const note = ["check", "draft"].includes(route)
+            ? " I haven’t started work. " + (row.desk.restriction || "Check the current status first.")
+            : "";
+          await post(linear, row.linear_id, idFor("answer", cmd.id), message + note, thread.root);
+          await patch(db, thread, { opened_at: cmd.date });
+          changed.add(row.linear_id);
+          continue;
+        }
+      }
       if (cmd.intent) {
         await respond(db, linear, row, thread, proposal, cmd);
         continue;

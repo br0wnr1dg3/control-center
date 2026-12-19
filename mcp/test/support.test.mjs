@@ -621,6 +621,8 @@ test("CGS requires explicit approval even for a listed approver and reports new 
   ok(await db.from("support_inboxes").update({linear_team:"CGS"}).eq("inbox_id",INBOX));
   ok(await db.from("support_updates").delete().eq("team_id",team.id));
   ok(await db.from("support_updates").insert({team_id:team.id,day:"2000-01-01"}));
+  // Prior test fixtures predate the rolling engineering report.
+  ok(await db.from("tasks").update({created_at:new Date(Date.now()-5*86400000).toISOString()}).eq("team_id",team.id).not("parent_id","is",null));
   const {task,msg} = await send({from:BOSS,subject:"CSV error"});
   assert.match(task.description,/Never implement a change/);
   const ticket = await tool("open_ticket",{id:task.id,title:"Repair CSV",description:"Fix upload"});
@@ -655,17 +657,33 @@ test("CGS requires explicit approval even for a listed approver and reports new 
   ok(await db.rpc("ensure_support_tickets"));
   ok(await db.from("support_tickets").update({identifier:"CGS-333",url:"https://linear.app/test/issue/CGS-333",
     desk:{phase:"Needs decision",flags:["Needs action"],action:"Verify on staging"}}).eq("task_id",task.id));
+  // Exercise the evening slot with a fixed Pacific clock and the same local fake.
+  const {build}=await import("esbuild");
+  const bundle=await build({entryPoints:[new URL("../src/support-update.ts",import.meta.url).pathname],platform:"node",bundle:true,format:"cjs",write:false});
+  const {mkdtemp,writeFile,rm}=await import("node:fs/promises");
+  const {tmpdir}=await import("node:os");
+  const folder=await mkdtemp(tmpdir()+"/cgs-brief-");
+  const output=folder+"/test.cjs";
+  await writeFile(output,bundle.outputFiles[0].text);
+  const {reviewSlot,briefCGS}=(await import(output)).default;
+  await rm(folder,{recursive:true});
+  assert.equal(reviewSlot(new Date("2026-07-01T15:00:00Z")).slot,8);
+  assert.equal(reviewSlot(new Date("2026-12-01T19:00:00Z")).slot,11);
+  assert.equal(reviewSlot(new Date("2026-12-01T21:00:00Z")),undefined);
+  const evening=new Date();
+  evening.setUTCHours(0,0,0,0);
+  while(evening.getTime()<Date.now()||reviewSlot(evening)?.slot!==17)evening.setUTCHours(evening.getUTCHours()+1);
+  const brief=()=>briefCGS({SUPABASE_URL:DB_URL,SUPABASE_SERVICE_ROLE_KEY:KEY,SLACK_WEBHOOKS:JSON.stringify({[TEAM]:"http://localhost:8799/slack"})},evening);
   slack.length=0;
-  await fetch(BASE+"/__scheduled");
-  const digest = slack.find(s=>s.startsWith("*CGC Tech Support*"));
+  await brief();await brief();
+  const digest=slack.find(s=>s.startsWith("*CGC Tech Support · Evening*"));
   assert.match(digest,/CGS-333.*CSV error.*Verify on staging/);
   assert.doesNotMatch(digest,/CC-\d+/);
-  assert.match(digest,/1 new · 1 awaiting approval/);
-  assert.match(digest,/CGC-101.*Repair CSV.*CGS-333.*approved/);
-  assert.match(digest,/Still awaiting approval[\s\S]*CGC-102.*New field.*needs approval/);
-  assert.equal((digest.match(/Repair CSV/g)??[]).length,1);
+  assert.match(digest,/1 new in 24h · 1 awaiting approval/);
+  assert.match(digest,/CGC-101.*Repair CSV.*approved/);
+  assert.match(digest,/CGC-102.*New field.*needs approval/);
+  assert.equal(slack.filter(s=>s.startsWith("*CGC Tech Support · Evening*")).length,1);
   await fetch(BASE+"/__scheduled");
-  assert.equal(slack.filter(s=>s.startsWith("*CGC Tech Support*")).length,1);
   const weekend = {p_day:"2099-01-10",p_since:new Date().toISOString(),p_cgs_only:true};
   const next = ok(await db.rpc("claim_support_digest",weekend)).find(r=>r.team_key===TEAM);
   assert.deepEqual(next.engineering.map(e=>[e.id,e.fresh]),[["CGC-102",false]]);

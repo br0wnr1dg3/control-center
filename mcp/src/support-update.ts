@@ -147,14 +147,18 @@ export async function announceSupportUpdates(env: UpdateEnv, now = new Date()) {
   const urls = slackWebhooks(env);
   if (!Object.keys(urls).length) return 0;
   const { due, daily, day, since } = updateDue(now, env);
-  if (!daily) return 0;
+  const briefed=await briefCGS(env,now).catch(()=>{console.error("CGS briefing unavailable");return 0});
+  if (!daily) return briefed;
   const { data, error } = await serviceClient(env).rpc("claim_support_digest", { p_day: day, p_since: since.toISOString(), p_cgs_only: !due });
   if (error) {
     console.error("slack: claiming support updates failed:", error.message);
     return 0;
   }
-  let sent = 0;
+  let sent = briefed;
   for (const u of (data ?? []) as Claimed[]) {
+    if(u.items.every(i=>i.team==="CGS"))continue;
+    u.items=u.items.filter(i=>i.team!=="CGS");
+    u.engineering=[];
     const url = urls[u.team_key.toLowerCase()] ?? urls["*"];
     const engineering = u.engineering ?? [];
     if (!url || (!engineering.length && (!due || !u.items.length))) continue;
@@ -164,4 +168,65 @@ export async function announceSupportUpdates(env: UpdateEnv, now = new Date()) {
     if (await postToSlack(url, message, `support update for ${u.team_key}`)) sent++;
   }
   return sent;
+}
+
+// The same action and owner as the shared board, once per Pacific review window.
+export function reviewSlot(now:Date){
+ const zone="America/Los_Angeles";
+ const parts=Object.fromEntries(new Intl.DateTimeFormat("en-US",{timeZone:zone,hourCycle:"h23",hour:"numeric",minute:"numeric"}).formatToParts(now).map(p=>[p.type,p.value]));
+ const slot=Number(parts.hour);
+ if(![8,11,17].includes(slot)||Number(parts.minute)>14)return;
+ return {slot,day:now.toLocaleDateString("en-CA",{timeZone:zone})};
+}
+type CaseRow={desired?:string;identifier:string|null;url:string|null;title:string;state:string;desk:{phase:string;owner:string;action:string;request?:string;flags:string[]}|null};
+export function briefingText(rows:CaseRow[],tickets:Engineering[],slot:number){
+ const open=rows.filter(r=>!["Resolved","No action"].includes(r.desk?.phase??r.state??r.desired));
+ const sections=new Map<string,string[]>();
+ for(const r of open){
+  const d=r.desk;
+  const phase=d?.phase??r.state??r.desired??"New";
+  const group=phase==="On hold"?"On hold":/^Waiting on/.test(phase)?"Waiting on customer":d?.owner==="Chris"?"Chris":!d||d.flags.includes("Needs action")||phase==="Testing"?"Waqqas":"In progress";
+  const link=r.url?.startsWith("https://linear.app/")?`<${r.url}|${r.identifier}>`:"Sync pending";
+  const detail=d?.action??"Check the new request in Linear";
+  const line="• "+link+" "+escape((d?.request||r.title).replace(/\s+/g," ").slice(0,85))+" — "+escape(detail.slice(0,170));
+  sections.set(group,[...(sections.get(group)??[]),line]);
+ }
+ const count=(sections.get("Chris")?.length??0)+(sections.get("Waqqas")?.length??0);
+ const lines=[`*CGC Tech Support · ${slot===8?"Morning":slot===11?"Midday":"Evening"}* · ${open.length} open · ${count} need attention`];
+ for(const group of ["Chris","Waqqas","In progress","Waiting on customer","On hold"]){
+  const items=sections.get(group);
+  if(items)lines.push("*"+group+"*",...items);
+ }
+ if(slot===17&&tickets.length){
+   lines.push("*Engineering · "+tickets.filter(t=>t.fresh).length+" new in 24h · "+tickets.filter(t=>t.status==="new").length+" awaiting approval*");
+   for(const t of tickets)lines.push("• "+(t.url&&t.id?`<${t.url}|${t.id}>`:"Sync pending")+" "+escape(t.title.slice(0,100))+" · "+(t.status==="new"?"needs approval":t.status==="ready"?"approved":t.status.replaceAll("_"," ")));
+ }
+ const workspace=rows.find(r=>r.url)?.url?.match(/^https:\/\/linear\.app\/[\w-]+/)?.[0];
+ if(workspace)lines.push("<"+workspace+"/team/CGS/all|Open the board>");
+ return lines.join("\n");
+}
+export async function briefCGS(env:UpdateEnv,now:Date){
+ const window=reviewSlot(now);
+ if(!window)return 0;
+ const db=serviceClient(env), urls=slackWebhooks(env);
+ const {data}=await db.from("support_inboxes").select("team_id,teams(key)").eq("linear_team","CGS");
+ let sent=0;
+ for(const entry of data??[]){
+   const team=Array.isArray(entry.teams)?entry.teams[0]:entry.teams;
+   const url=urls[team?.key?.toLowerCase()]??urls["*"];
+   if(!url)continue;
+   const key={team_id:entry.team_id,...window};
+   if((await db.from("cgs_briefings").select("day").match(key).maybeSingle()).data)continue;
+   const rows=await db.from("support_threads").select("identifier,url,title,state,desired,desk").eq("team_id",entry.team_id).eq("linear_team","CGS").order("task_id");
+   if(rows.error)continue;
+   const tickets=window.slot===17?await db.rpc("support_engineering_report",{p_team:entry.team_id,p_from:new Date(now.getTime()-24*HOUR).toISOString(),p_until:now.toISOString()}):null;
+   if(tickets?.error)continue;
+   if((await db.from("cgs_briefings").insert(key)).error)continue;
+   const text=briefingText(rows.data,tickets?.data??[],window.slot);
+   if(await postToSlack(url,{text},"CGS review")){
+     sent++;
+     await db.from("cgs_briefings").update({sent_at:now.toISOString()}).match(key);
+   }
+ }
+ return sent;
 }

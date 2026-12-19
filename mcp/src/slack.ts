@@ -114,8 +114,7 @@ export async function announce(env: SlackEnv) {
   for (const n of (data ?? []) as Claimed[]) {
     const url = urls[(n.team_key ?? "").toLowerCase()] ?? urls["*"];
     if (!url) continue;
-    if (n.support_team === "CGS" && n.kind === "handoff" && n.status !== "new" &&
-        !n.draft_inbox && !n.body.startsWith("Support action · ")) continue;
+    if (n.support_team === "CGS" && !n.body.startsWith("Support action · Urgent")) continue;
     if (await postToSlack(url, slackMessage(n, env), `CC-${n.task_id} notification ${n.id}`)) sent++;
   }
   return sent;

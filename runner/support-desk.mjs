@@ -1,3 +1,4 @@
+import { sharedDesk, caseDescription, phaseName } from "./support-summary.mjs";
 import { reviewerDesk, readReview, reviewQuery } from "./support-review.mjs";
 import { resolutionEvidence, finishSupport } from "./support-release.mjs";
 import { isDeepStrictEqual } from "node:util";
@@ -237,6 +238,7 @@ export function descriptionFor(desk, description, assignee) {
     description?.startsWith(heading) && description.includes(divider)
       ? description.slice(description.indexOf(divider) + divider.length).trimStart()
       : (description ?? "");
+  if (desk.summary_version >= 4) return caseDescription(desk, original);
   const links = [
     ...desk.issues.map((i) => "[" + i.identifier + "](" + i.url + ") · " + i.name),
     ...desk.prs.map(
@@ -263,19 +265,51 @@ export function descriptionFor(desk, description, assignee) {
   ].join("\n\n");
 }
 
-export async function prepareBoard(linear, log, apply = false) {
+const renamed = new Set();
+export async function prepareBoard(linear, log, apply = false, rollout = false) {
   const data = await linear(`query SupportDesk {
     teams(filter:{key:{eq:"CGS"}}){nodes{id states{nodes{id name}} labels(first:100){nodes{id name}}}}
     customViews(first:100,filter:{team:{key:{eq:"CGS"}},shared:{eq:true}}){nodes{name}}
   }`);
   const team = data.teams.nodes[0];
   if (!team) throw new Error("No CGS team visible");
+  // Preserve issue history and shared filters by renaming existing states in place.
+  if (rollout) {
+    for (const state of team.states.nodes) {
+      if (!["Needs decision", "In development", "In testing", "Waiting on client"].includes(state.name)) continue;
+      const name = phaseName(state.name);
+      if (team.states.nodes.some((n) => n.name.toLowerCase() === name.toLowerCase()) || renamed.has(state.id)) continue;
+      renamed.add(state.id);
+      try {
+        const r = await linear(
+          "mutation RenameSupportState($id:String!,$input:WorkflowStateUpdateInput!){workflowStateUpdate(id:$id,input:$input){success}}",
+          { id: state.id, input: { name } },
+        );
+        if (r.workflowStateUpdate.success) state.name = name;
+      } catch (e) {
+        log("CGS workflow rename " + state.name + ":", e.message);
+      }
+    }
+  }
   const states = nameMap(team.states.nodes),
     labels = nameMap(team.labels.nodes);
   for (const name of ["On hold", "Investigating", "Waiting on client", "No action", "Resolved"]) {
     const actual = team.states.nodes.find((s) => s.name.toLowerCase() === name.toLowerCase());
     if (actual) states.set(name, actual.id);
   }
+  const names = team.states.nodes.map((s) => s.name);
+  for (const name of ["New", "Needs review", "In progress", "Testing", "Waiting on customer"]) {
+    const actual = team.states.nodes.find((s) => s.name.toLowerCase() === name.toLowerCase());
+    if (actual) states.set(name, actual.id);
+  }
+  for (const name of ["Needs decision", "In development", "In testing", "Waiting on client"]) {
+    if (!states.has(phaseName(name)) && states.has(name)) states.set(phaseName(name), states.get(name));
+  }
+  for (const [name, id] of [...states]) {
+    if (!states.has(phaseName(name))) states.set(phaseName(name), id);
+  }
+  for (const name of Object.keys(phases))
+    if (!states.has(name) && states.has(phaseName(name))) states.set(name, states.get(phaseName(name)));
   const errors = [];
   for (const [name, color] of Object.entries(phases)) {
     if (states.has(name)) continue;
@@ -326,12 +360,12 @@ export async function prepareBoard(linear, log, apply = false) {
       log("CGS view:", e.message);
     }
   }
-  return { states, labels, errors };
+  return { states, labels, errors, names };
 }
 
 const fields = "id identifier url updatedAt state {type name} attachments(first:20){nodes{url}}";
 export const deskQuery = `query SupportDetails($id:String!){
-  issue(id:$id){description assignee{name} state{name} labels(first:100){nodes{id}}
+  issue(id:$id){attachments(first:50){nodes{url}} description assignee{name} state{name} labels(first:100){nodes{id}}
     relations(first:50){nodes{type relatedIssue{${fields}}}}
     inverseRelations(first:50){nodes{type issue{${fields}}}}
   }
@@ -347,11 +381,13 @@ export async function reconcileDesk(
   { changedIds, quick, health, interrupt = async () => {} } = {},
 ) {
   const columns =
-    "reviewer_state,reviewer_since,task_id,linear_id,identifier,task_updated_at,labels,created_at,desired,kind,status,eng_open,drafted_at,sent_at,answered,awaits_reply,owed,follow_up,links,message_id,desk,state";
+    "reviewer_state,reviewer_since,task_id,linear_id,identifier,task_updated_at,labels,created_at,desired,kind,status,eng_open,drafted_at,sent_at,answered,awaits_reply,owed,follow_up,links,message_id,desk,state,title,url";
   const query = "support_threads?linear_team=eq.CGS&identifier=not.is.null&select=" + columns;
-  const rows = (await db(query)).filter((r) => !quick || changedIds.has(r.linear_id));
+  const peers = await db(query);
+  const rows = peers.filter((r) => !quick || changedIds.has(r.linear_id));
   if (!rows.length) return;
-  const board = await prepareBoard(linear, log);
+  const board = await prepareBoard(linear, log, false, !!health);
+  if (health) health.workflow = board.names;
   if (health) {
     health.missing = board.errors;
     if (!quick) {
@@ -365,10 +401,20 @@ export async function reconcileDesk(
   const children = await db(
     "tasks?parent_id=in.(" +
       rows.map((r) => r.task_id) +
-      ")&select=id,parent_id,kind,status,external_ref,links,updated_at",
+      ")&select=id,parent_id,kind,status,external_ref,links,updated_at,title,support_approval_required",
   );
   const checks = await db("support_sender_review?task_id=in.(" + rows.map((r) => r.task_id) + ")");
   const policy = new Map(checks.map((c) => [c.task_id, c]));
+  const real = rows.some((r) => r.title && r.message_id);
+  const cases = real ? await db("cgs_cases?select=*") : [];
+  const mail = real
+    ? await db("cgs_mail?reported=is.false&select=root,prompt_id,claimed_at,cgs_discussions!inner(task_id,message_id)")
+    : [];
+  const senders = real
+    ? await db(
+        "email_messages?task_id=in.(" + rows.map((r) => r.task_id) + ")&select=task_id,message_id,from_address,trusted",
+      )
+    : [];
   const prs = new Map();
   for (const row of rows) {
     try {
@@ -417,7 +463,12 @@ export async function reconcileDesk(
         name: i.state.name,
         updated_at: i.updatedAt,
       }));
-      const matches = [...links, ...unique.flatMap((i) => i.attachments.nodes.map((a) => a.url))]
+      const matches = [
+        ...links,
+        ...(cases.find((c) => c.task_id === row.task_id && c.message_id === row.message_id)?.facts?.prs ?? []),
+        ...(issue.attachments?.nodes ?? []).map((a) => a.url),
+        ...unique.flatMap((i) => i.attachments.nodes.map((a) => a.url)),
+      ]
         .map((u) => prPattern.exec(u))
         .filter(Boolean);
       const pulls = [];
@@ -442,7 +493,7 @@ export async function reconcileDesk(
       }
       Object.assign(row, policy.get(row.task_id));
       row.resolution = await resolutionEvidence(db, row, pulls);
-      const desk = reviewerDesk(row, assessment(row, tasks, issues, pulls));
+      let desk = reviewerDesk(row, assessment(row, tasks, issues, pulls));
       if (decision === "unverified" && !row.reviewer_state) {
         desk.phase = "Needs decision";
         desk.action = "Cannot investigate until an approved sender emails a verified request";
@@ -451,10 +502,49 @@ export async function reconcileDesk(
       if (desk.phase === "Resolved" && row.status === "ready" && row.kind === "human" && row.resolution.verified) {
         if (!(await finishSupport(db, row, pulls[0].release))) continue;
       }
-      const fallback = desk.phase === "Needs decision" ? "Investigating" : "With engineering";
-      const state = board.states.has(desk.phase) ? desk.phase : fallback;
+      const originalPhase = desk.phase;
+      if (row.title && row.message_id) {
+        const context = cases.find((c) => c.task_id === row.task_id && c.message_id === row.message_id);
+        const source = senders.find((m) => m.task_id === row.task_id && m.message_id === row.message_id);
+        row.sourceEmail = source?.from_address;
+        row.trusted = source?.trusted;
+        if (!context)
+          await db("cgs_cases?on_conflict=task_id", {
+            method: "POST",
+            prefer: "resolution=merge-duplicates,return=minimal",
+            body: {
+              task_id: row.task_id,
+              message_id: row.message_id,
+              facts: {},
+              brief: null,
+              checked_at: null,
+              request_at: new Date().toISOString(),
+            },
+          });
+        else if (
+          !context.request_at &&
+          context.checked_at &&
+          Date.parse(context.checked_at) < Date.parse(desk.activity)
+        )
+          await db("cgs_cases?task_id=eq." + row.task_id, {
+            method: "PATCH",
+            body: { request_at: new Date().toISOString() },
+          });
+        desk = sharedDesk(
+          row,
+          desk,
+          tasks,
+          context,
+          peers,
+          mail.find(
+            (m) => m.cgs_discussions.task_id === row.task_id && m.cgs_discussions.message_id === row.message_id,
+          ),
+        );
+      }
+      const target = board.states.get(desk.phase) ?? board.states.get(originalPhase);
+      const state = [...board.states].find(([, id]) => id === target)?.[0] ?? issue.state.name;
       desk.setup_pending = board.errors;
-      desk.summary_version = 3;
+      desk.summary_version ??= 3;
       desk.assignee = issue.assignee?.name ?? null;
       const current = new Set(issue.labels.nodes.map((l) => l.id));
       const input = {};
@@ -488,7 +578,7 @@ export async function reconcileDesk(
           body: { desk, state, synced_at: new Date().toISOString() },
         });
         const alert =
-          desk.phase === "In testing" ||
+          desk.phase === "Testing" ||
           desk.stage.startsWith("Merged to staging") ||
           desk.flags.includes("Stuck") ||
           (desk.phase === "Needs decision" && desk.action.startsWith("Verify production"));
