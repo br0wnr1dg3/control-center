@@ -30,6 +30,7 @@
 
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { addToNamedBatch } from "./batch";
+import { marksCSS, marksJS } from "./review-markup";
 import { database, escapeHtml, fromOwnPage, json, mayUpload, readJson, text, PAGE_HEADERS, randomToken, reviewPath, teamKey, tokenOf, type ReviewEnv } from "./review-shared";
 
 export type { ReviewEnv };
@@ -230,14 +231,16 @@ async function ownerHash(request: Request): Promise<string | null> {
 
 const NOTE_MAX = 5000;
 const TIMECODE_MAX = 1_000_000; // seconds: eleven days, far past any cut, and far inside what the timecode's label can be made from
-const NOTE_COLUMNS = "id,author,author_name,body,timecode,still_url,quote,quote_start,created_at,edited_at,owner_hash";
+const NOTE_COLUMNS = "id,author,author_name,body,timecode,timecode_end,drawing,still_url,quote,quote_start,created_at,edited_at,owner_hash";
 type NoteRow = {
   id: number; author: string; author_name: string | null; body: string; timecode: number | null; still_url: string | null;
+  timecode_end: number | null; drawing: number[][][] | null;
   quote: string | null; quote_start: number | null; created_at: string; edited_at: string | null; owner_hash: string | null;
 };
 // What a page is given: never the hash, only whether the note is this browser's.
 const noteOut = (n: NoteRow, hash: string | null) => ({
   id: n.id, author: n.author, author_name: n.author_name, body: n.body, timecode: n.timecode, still_url: n.still_url,
+  timecode_end: n.timecode_end, drawing: n.drawing,
   quote: n.quote, quote_start: n.quote_start, created_at: n.created_at, edited_at: n.edited_at,
   mine: Boolean(hash && n.owner_hash && n.owner_hash === hash),
 });
@@ -309,6 +312,23 @@ async function data(request: Request, db: SupabaseClient, review: Review) {
   });
 }
 
+// Both the preview and saved still use normalized strokes. Only accept the bounded numeric
+// representation produced by the pen, circle and arrow tools, never markup or drawing commands.
+function validDrawing(value: unknown): value is number[][][] {
+  if (!Array.isArray(value) || !value.length || value.length > 32) return false;
+  let count = 0;
+  for (const stroke of value) {
+    if (!Array.isArray(stroke) || stroke.length < 2 || stroke.length > 512) return false;
+    count += stroke.length;
+    if (count > 4096) return false;
+    for (const p of stroke) {
+      if (!Array.isArray(p) || p.length !== 2 || !p.every(n => Number.isFinite(n) && n >= 0 && n <= 1 &&
+        n === Math.round(n * 10000) / 10000)) return false;
+    }
+  }
+  return true;
+}
+
 async function addNote(request: Request, env: ReviewEnv, db: SupabaseClient, review: Review) {
   const input = await readJson(request);
   const body = text(input.body)?.trim();
@@ -327,28 +347,46 @@ async function addNote(request: Request, env: ReviewEnv, db: SupabaseClient, rev
     if (earlier) return json(noteOut(earlier, hash));
   }
 
-  // The frame is a nicety; the comment and its timecode are the point. So a still that can't be read or
-  // stored (R2 throws rather than answering) costs the still, not the comment.
+  const timecode = typeof input.timecode === "number" && Number.isFinite(input.timecode) && input.timecode >= 0 ? input.timecode : null;
+  const end = input.timecode_end ?? null, drawing = input.drawing ?? null;
+  if ((end !== null || drawing !== null) && (timecode === null || !review.content_type?.startsWith("video/"))) {
+    return json({ error: "A drawing or range needs a start time on a video." }, 400);
+  }
+  // The database stores seconds as real. A range must still have width at that precision.
+  if (end !== null && (typeof end !== "number" || !Number.isFinite(end) || end > TIMECODE_MAX ||
+      Math.fround(end) <= Math.fround(timecode!))) {
+    return json({ error: "The range must end after its start." }, 400);
+  }
+  if (drawing !== null && !validDrawing(drawing)) return json({ error: "Check the drawing and try again." }, 400);
+
+  // Ordinary notes still survive a failed capture. With a drawing the picture is part of the
+  // instruction, so a missing marked still must leave the draft with the reviewer for retry.
   let stillUrl: string | null = null, stillFile: string | null = null, stillFailed = false;
   const still = text(input.still);
   if (still?.startsWith("data:image/jpeg;base64,") && still.length < 7_000_000) {
     try {
       const bytes = Uint8Array.from(atob(still.slice(still.indexOf(",") + 1)), (c) => c.charCodeAt(0));
-      if (bytes.byteLength < 5_000_000) {
+      const jpeg = bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255 && bytes.at(-2) === 255 && bytes.at(-1) === 217;
+      if (bytes.byteLength < 5_000_000 && (drawing === null || jpeg)) {
         const file = `${crypto.randomUUID()}.jpg`;
         await env.MEDIA.put(`${stillsDir(review)}/${file}`, bytes, { httpMetadata: { contentType: "image/jpeg" } });
         stillFile = file;
         stillUrl = `${env.PUBLIC_URL}/r/${review.token}/still/${file}`;
       }
     } catch (err) {
+      if (drawing !== null && err instanceof DOMException && err.name === "InvalidCharacterError") {
+        return json({ error: "The marked frame needs a valid JPEG." }, 400);
+      }
       stillFailed = true;
       console.error("review note: still not stored", review.id, err);
     }
   }
+  if (drawing !== null && !stillUrl) {
+    return json({ error: "The marked frame couldn't be saved. Your drawing is still here. Try again." }, stillFailed ? 503 : 400);
+  }
   const dropStill = async () => {
     if (stillFile) await env.MEDIA.delete(`${stillsDir(review)}/${stillFile}`).catch((err) => console.error("review note: still not removed", review.id, err));
   };
-  const timecode = typeof input.timecode === "number" && Number.isFinite(input.timecode) && input.timecode >= 0 ? input.timecode : null;
   const quote = text(input.quote)?.trim().slice(0, 2000) || null;
   const quoteStart = quote && typeof input.quote_start === "number" && Number.isInteger(input.quote_start) && input.quote_start >= 0 ? input.quote_start : null;
   const { data: note, error } = await db
@@ -360,6 +398,8 @@ async function addNote(request: Request, env: ReviewEnv, db: SupabaseClient, rev
       body,
       review_id: review.id,
       timecode,
+      timecode_end: end,
+      drawing,
       still_url: stillUrl,
       quote,
       quote_start: quoteStart,
@@ -620,7 +660,7 @@ const REVIEW_PAGE = String.raw`<!doctype html>
   /* Dragged with a finger as well as a mouse: touch-action keeps the page from scrolling instead. The whole
      band takes the drag; the rail is the thin line in it, and each note's marker sits just under the rail. */
   .track { position: relative; height: 34px; cursor: pointer; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
-  .track:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: 6px; }
+  .track:has(.head:focus-visible) { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: 6px; }
   .track .rail { position: absolute; left: 0; right: 0; top: 9px; height: 8px; border-radius: 4px; background: #37373f; overflow: hidden; pointer-events: none; }
   .track .played { height: 100%; width: 0; background: var(--accent); }
   .track .head { position: absolute; top: 6px; width: 14px; height: 14px; margin-left: -7px; border-radius: 50%; background: #fff; box-shadow: 0 0 0 2px rgba(0, 0, 0, .4); pointer-events: none; transition: transform .1s; }
@@ -704,6 +744,19 @@ const REVIEW_PAGE = String.raw`<!doctype html>
     #notes { overflow: visible; }
     .composer { position: sticky; bottom: 0; z-index: 5; padding-bottom: max(12px, env(safe-area-inset-bottom)); }
   }
+  ${marksCSS}
+  .stage { position: relative; }
+  .mark-tools { --mark-muted: var(--muted); margin: 6px 0 5px; }
+  .track { margin-inline: 6px; }
+  @media (max-width: 900px) { .track { margin-inline: 14px; } }
+  .track .marker.interval { border-radius: 4px; margin-left: 0; min-width: 5px; height: 9px; transform: none; }
+  .track .marker.interval:hover, .track .marker.interval.now, .track .marker.interval.on { transform: none; }
+  .noteHead { flex-wrap: wrap; gap: 4px 7px; }
+  .noteHead .author { max-width: 100%; }
+  .note .playRange { color: var(--accent); margin: 4px 0; }
+  .note .drawn { color: var(--muted); font-size: 12px; margin-right: 8px; }
+  #stamp { max-width: 100%; }
+  .composeBox .row { flex-wrap: wrap; }
 </style>
 <header class="bar">
   <div class="barLeft">
@@ -739,6 +792,9 @@ const REVIEW_PAGE = String.raw`<!doctype html>
     <dt><kbd>←</kbd> <kbd>→</kbd></dt><dd>One frame (also <kbd>,</kbd> <kbd>.</kbd>)</dd>
     <dt><kbd>Shift</kbd> <kbd>←</kbd> <kbd>→</kbd></dt><dd>One second</dd>
     <dt><kbd>C</kbd></dt><dd>Comment on this frame</dd>
+    <dt><kbd>D</kbd> <kbd>Esc</kbd></dt><dd>Draw or finish drawing</dd>
+    <dt><kbd>I</kbd> <kbd>O</kbd></dt><dd>Mark start and end</dd>
+    <dt><kbd>Shift</kbd> + drag</dt><dd>Select a timeline range</dd>
     <dt><kbd>M</kbd></dt><dd>Mute</dd>
     <dt><kbd>F</kbd></dt><dd>Full screen</dd>
     <dt><kbd>Enter</kbd></dt><dd>Send the comment (<kbd>Shift</kbd> <kbd>Enter</kbd> for a new line)</dd>
@@ -760,7 +816,8 @@ const REVIEW_PAGE = String.raw`<!doctype html>
     <div id="newer" hidden><span id="newerText"></span><a id="newerOpen" href="#"></a></div>
     <div class="stage" id="stage"></div>
     <div id="videoControls" hidden>
-      <div class="track" id="track" role="slider" tabindex="0" aria-label="Seek" aria-valuemin="0"><div class="rail"><div class="played" id="played"></div></div><div class="head" id="head"></div><div class="tip" id="tip"></div></div>
+      <div id="markTools" class="mark-tools" role="group" aria-label="Frame and range tools"></div>
+      <div class="track" id="track"><div class="rail"><div class="played" id="played"></div></div><div class="head" id="head" role="slider" tabindex="0" aria-label="Seek" aria-valuemin="0"></div><div class="tip" id="tip"></div></div>
       <div class="transport">
         <button class="ib" id="back5" title="Back 5 seconds (J)" aria-label="Back 5 seconds" data-icon="rewind"></button>
         <button class="ib" id="back" title="Previous frame (←)" aria-label="Previous frame" data-icon="prev"></button>
@@ -788,7 +845,7 @@ const REVIEW_PAGE = String.raw`<!doctype html>
       <div id="pending" hidden><div class="quote" id="pendingQuote"></div><button id="clearQuote" title="Make it a general comment">×</button></div>
       <div class="composeBox">
         <textarea id="body" rows="2" maxlength="5000" placeholder="Leave a comment (Enter sends)" aria-label="Comment"></textarea>
-        <div class="row"><span class="tc" id="stamp" title="The comment is pinned to this frame" hidden>0:00.0</span><span class="muted" id="addState"></span><span class="spacer"></span><button class="primary small" id="add" data-icon="send">Send</button></div>
+        <div class="row"><span class="tc" id="stamp" title="The frame or range for this comment" hidden>0:00.0</span><span class="muted" id="addState" role="status"></span><span class="spacer"></span><button class="lk" id="discard" hidden>Discard draft</button><button class="primary small" id="add" data-icon="send">Send</button></div>
       </div>
     </div>
   </aside>
@@ -796,6 +853,7 @@ const REVIEW_PAGE = String.raw`<!doctype html>
 <div id="toast" role="status" hidden></div>
 <button id="quoteBtn" class="primary small" hidden>Comment</button>
 <script>
+${marksJS}
 // The version on screen. A video's versions swap in place, so this changes without a page load.
 let token = "__TOKEN__", base = "/r/" + token;
 let review = null, chain = [], listPath = null;
@@ -805,6 +863,16 @@ const fmt = (s) => Math.floor(s / 60) + ":" + (s % 60).toFixed(1).padStart(4, "0
 const store = { get: (k) => { try { return localStorage.getItem(k); } catch { return null; } },
                 set: (k, v) => { try { v === null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch {} } };
 let video = null, doc = null, docHtml = "", notes = [], pending = null, mode = null;
+let marks = null;
+const drafts = new Map();
+const videoMark = (n) => ({t: n.timecode, end: n.timecode_end, drawing: n.drawing});
+const videoLabel = (n) => n.timecode_end != null ? rangeLabel(n.timecode, n.timecode_end)
+  : n.drawing ? rangeTime(n.timecode) : fmt(n.timecode);
+function inspectNote(n) {
+  if (!video || n.timecode === null) return;
+  marks.show(videoMark(n));
+  focusNote(n.id, false);
+}
 
 // ---------- Requests ----------
 
@@ -887,6 +955,7 @@ function placePop() {
 }
 function showPop(pop, anchor, above) {
   closePop();
+  if (!$("toast").querySelector("a")) $("toast").hidden = true;
   pop.hidden = false; anchor.setAttribute("aria-expanded", "true");
   popped = { pop, anchor, above: Boolean(above) };
   placePop();
@@ -1117,14 +1186,18 @@ function render() {
     el.className = "note"; el.dataset.id = n.id;
     const missing = doc && n.at === null;
     el.innerHTML = '<div><div class="noteHead"><span class="author">' + esc(n.author_name || n.author) + '</span>' +
-      (n.timecode !== null ? '<button class="tc" title="Go to this frame">' + fmt(n.timecode) + '</button>' : "") +
+      (n.timecode !== null ? '<button class="tc" title="Go to this frame">' + videoLabel(n) + '</button>' : "") +
       (n.created_at ? '<span class="when"' + (n.edited_at ? ' title="Edited ' + esc(dayTime(n.edited_at)) + '"' : "") + '>' + day(n.created_at) + (n.edited_at ? " · edited" : "") + '</span>' : "") + '</div>' +
       (n.quote ? '<div class="quote' + (missing ? ' missing" title="Not found in this version' : "") + '">“' + esc(n.quote) + '”</div>' : "") +
-      '<div class="noteBody">' + esc(n.body) + '</div><div class="noteActs" hidden></div></div>' +
+      '<div class="noteBody">' + esc(n.body) + '</div>' +
+      (n.drawing ? '<span class="drawn">Drawing</span>' : "") +
+      (n.timecode_end != null ? '<button class="lk playRange">▶ Play range</button>' : "") +
+      '<div class="noteActs" hidden></div></div>' +
       (n.still_url ? '<img src="' + esc(n.still_url) + '" alt="" title="The frame this comment is on">' : "");
     if (n.mine && open) noteActions(el, n);
     // The timecode and the still go to the comment's frame; the text is left alone, so it can be selected.
-    const seek = () => { if (video && n.timecode !== null) { video.pause(); video.currentTime = n.timecode; focusNote(n.id, false); } };
+    const seek = () => inspectNote(n);
+    el.querySelector(".playRange")?.addEventListener("click", () => marks.playRange(n.timecode, n.timecode_end));
     el.querySelector(".tc")?.addEventListener("click", seek);
     el.querySelector("img")?.addEventListener("click", seek);
     if (!missing) el.querySelector(".quote")?.addEventListener("click", () => focusNote(n.id, true));
@@ -1134,7 +1207,11 @@ function render() {
   if (video && video.duration) {
     for (const n of notes) if (n.timecode !== null) {
       const m = document.createElement("div");
-      m.className = "marker"; m.style.left = (100 * n.timecode / video.duration) + "%"; m.title = fmt(n.timecode) + " · " + n.body;
+      m.className = "marker"; m.style.left = (100 * n.timecode / video.duration) + "%"; m.title = videoLabel(n) + " · " + n.body;
+      if (n.timecode_end != null) {
+        m.classList.add("interval");
+        m.style.width = (100 * (Math.min(n.timecode_end, video.duration) - n.timecode) / video.duration) + "%";
+      }
       m.dataset.t = n.timecode; m.dataset.id = n.id; // a tap on it seeks there; see the track's pointer handlers
       $("track").appendChild(m);
     }
@@ -1208,6 +1285,7 @@ async function removeNote() {
   // Not there any more is what was asked for (an earlier try may have done it).
   if (!r.ok && r.status !== 404) { e.err = true; e.state = why(r, "Couldn’t delete your comment. Try again."); render(); return; }
   notes = notes.filter((n) => n.id !== e.id);
+  marks?.forget();
   editing = null; highlight(); render();
 }
 
@@ -1217,7 +1295,11 @@ let nowId = null;
 function markNow(again) {
   if (!video) return;
   let best = null;
-  for (const n of notes) if (n.timecode !== null && n.timecode <= video.currentTime + 0.05 && (!best || n.timecode >= best.timecode)) best = n;
+  for (const n of notes) {
+    const reached = n.timecode_end == null ? n.timecode <= video.currentTime + 0.05
+      : n.timecode <= video.currentTime && video.currentTime < n.timecode_end;
+    if (n.timecode !== null && reached && (!best || n.timecode >= best.timecode)) best = n;
+  }
   const id = best ? String(best.id) : null;
   if (id === nowId && !again) return;
   nowId = id;
@@ -1226,13 +1308,20 @@ function markNow(again) {
   document.querySelectorAll('.note[data-id="' + id + '"], .marker[data-id="' + id + '"]').forEach((el) => el.classList.add("now"));
 }
 
-function still() {
-  if (!video || !video.videoWidth) return null;
-  const scale = Math.min(1, 960 / video.videoWidth);
+async function still(mark, version) {
+  // A note stays on the frame on which it was started, even after replaying the selected range.
+  if (!video.videoWidth) return null;
+  video.pause();
+  if (Math.abs(mark.t - video.currentTime) > 0.0001) video.currentTime = mark.t;
+  for (let tries = 0; (video.seeking || video.readyState < 2) && tries < 120 && version === token; tries++) await wait(25);
+  if (token !== version || video.seeking || video.readyState < 2 || Math.abs(mark.t - video.currentTime) > 0.001) return null;
+  const scale = Math.min(1, 960 / video.videoWidth, 1600 / video.videoHeight);
   const c = document.createElement("canvas");
   c.width = video.videoWidth * scale; c.height = video.videoHeight * scale;
-  c.getContext("2d").drawImage(video, 0, 0, c.width, c.height);
-  return c.toDataURL("image/jpeg", 0.8);
+  const ctx = c.getContext("2d");
+  ctx.drawImage(video, 0, 0, c.width, c.height);
+  if (mark.drawing) paintDrawing(ctx, mark.drawing);
+  return c.toDataURL("image/jpeg", 0.88);
 }
 
 let sending = false; // Enter pressed twice sends once
@@ -1240,20 +1329,38 @@ let sending = false; // Enter pressed twice sends once
 // answer was lost isn't saved twice. Changing the text makes it a different comment.
 let sendKey = null;
 async function add() {
-  const body = $("body").value.trim();
-  if (!body || sending) return;
+  if (sending || marks?.isActive()) return;
+  const mark = marks?.snapshot();
+  const body = $("body").value.trim() || (mark?.drawing ? "See the marked frame." : "");
+  if (!body) {
+    if (mark?.end != null) { $("addState").textContent = "Write a comment for the range."; $("body").focus(); }
+    return;
+  }
   const who = nameFrom($("nameInput"));
   $("addState").className = "muted";
   if (!who) { $("addState").textContent = "Add your name to send."; return; }
   const at = token;
-  if (!sendKey || sendKey.body !== body || sendKey.token !== at) sendKey = { key: random(16), body, token: at };
-  sending = true; $("add").disabled = true; $("addState").textContent = "Saving…";
+  const signature = JSON.stringify([body, mark, pending, who]);
+  if (!sendKey || sendKey.signature !== signature || sendKey.token !== at) sendKey = { key: random(16), signature, token: at };
+  sending = true; $("add").disabled = $("body").readOnly = true; marks?.lock(true); $("addState").textContent = "Saving…";
+  const unlock = () => { sending = false; $("add").disabled = $("body").readOnly = false; marks?.lock(false); };
   const payload = { name: who, body, client_key: sendKey.key };
-  if (video) { payload.timecode = video.currentTime; try { payload.still = still(); } catch {} }
+  if (mark) {
+    payload.timecode = mark.t;
+    payload.timecode_end = mark.end;
+    payload.drawing = mark.drawing;
+    try { payload.still = await still(mark, at); } catch {}
+    if (at !== token) { unlock(); return; }
+    if (mark.drawing && !payload.still) {
+      unlock(); $("addState").className = "muted err";
+      $("addState").textContent = "Couldn’t capture the drawing. Pause on its frame and try again."; return;
+    }
+  }
   if (pending) { payload.quote = pending.quote; payload.quote_start = pending.start; }
   const r = await call(base + "/notes", { method: "POST", headers: HEADERS, body: JSON.stringify(payload) }, 2,
     () => { if (at === token) $("addState").textContent = "Saving… trying again"; });
-  sending = false; $("add").disabled = false;
+  unlock();
+  if (r.ok) drafts.delete(at);
   if (at !== token) return; // another version was opened meanwhile; it's saved on its own
   // What was typed stays in the box whatever went wrong.
   if (!r.ok) { $("addState").className = "muted err"; $("addState").textContent = why(r, "Couldn’t save your comment. It’s still in the box; try again."); return; }
@@ -1262,6 +1369,7 @@ async function add() {
   if (!notes.some((n) => n.id === saved.id)) notes.push(saved);
   notes.sort((a, b) => (a.timecode ?? -1) - (b.timecode ?? -1));
   $("body").value = "";
+  if (marks) { marks.restore(null); marks.show(videoMark(saved), false); }
   // The comment is in; only its picture of the frame isn't, and the timecode still says where it is.
   $("addState").textContent = saved.still_failed ? "Comment saved, but the frame capture wasn’t." : "";
   setPending(null); render();
@@ -1294,8 +1402,19 @@ function renderDecision() {
   if (stale && current) { $("confirmOpen").textContent = "Open version " + current.version; $("confirmOpen").href = current.path; $("confirmOpen").onclick = (e) => { closePop(); openVersion(e, current); }; }
   placePop();
 }
+function unfinishedComment() {
+  if (!sending && !marks?.pending() && !marks?.isActive()) return false;
+  closePop();
+  document.body.classList.remove("collapsed");
+  if (!sending) {
+    $("addState").className = "muted err";
+    $("addState").textContent = "Send your draft or clear it before deciding.";
+    $("body").focus();
+  }
+  return true;
+}
 function openDecision(kind) {
-  if (!review) return;
+  if (!review || unfinishedComment()) return;
   const anchor = $(kind === "approve" ? "approve" : "changes");
   if (isOpen($("decision")) && deciding === kind) { closePop(); return; }
   deciding = kind; $("decisionState").textContent = "";
@@ -1316,6 +1435,7 @@ $("confirmYes").onclick = () => decide(deciding, deciding === "approve" && revie
 let decidingNow = false, decisionKey = null;
 async function decide(decision, confirmed) {
   if (decidingNow || !review) return;
+  if (unfinishedComment()) return;
   const who = nameFrom($("decisionName"));
   if (!who) { $("decisionState").textContent = "Add your name first."; placePop(); return; }
   const at = token, want = decision === "approve" ? "approved" : "changes_requested", message = $("message").value;
@@ -1408,6 +1528,11 @@ function openVersion(e, v) {
   show(v.token);
 }
 function show(next) {
+  if (marks?.pending()) drafts.set(token, { text: $("body").value, mark: marks.snapshot() });
+  else drafts.delete(token);
+  const draft = drafts.get(next);
+  $("body").value = draft?.text || "";
+  marks?.restore(draft?.mark);
   token = next; base = "/r/" + token;
   notes = []; review = null; nowId = null; editing = null; redeciding = false; sendKey = null; decisionKey = null;
   $("outcome").hidden = true; $("approve").hidden = $("changes").hidden = false;
@@ -1476,11 +1601,13 @@ function setupMedia(type, filename) {
     $("body").placeholder = "Leave a comment at this frame (Enter sends)";
     const track = $("track");
     // While a finger or mouse drags the timeline, the time shown is where it is, not where the video has got to.
-    let scrub = null, hoverT = null, wasPaused = null;
+    let scrub = null, hoverT = null, wasPaused = null, tappedMarker = null;
     const tick = () => {
       const t = scrub ? scrub.t : video.currentTime, d = video.duration || 0, pct = (100 * t / (d || 1)) + "%";
       $("clock").textContent = fmt(t) + " / " + fmt(d);
-      $("stamp").textContent = fmt(t);
+      const draft = marks?.snapshot();
+      $("stamp").textContent = draft?.end != null ? rangeLabel(draft.t, draft.end)
+        : draft?.drawing ? rangeTime(draft.t) : fmt(marks?.pending() ? draft.t : t);
       $("head").style.left = pct; $("played").style.width = pct;
       // The tip is over the finger while dragging, else over the mouse. Shifted by its own share so it stays on screen at either end.
       const tipT = scrub ? scrub.t : hoverT;
@@ -1488,13 +1615,14 @@ function setupMedia(type, filename) {
         const at = (100 * tipT / (d || 1)) + "%";
         $("tip").style.left = at; $("tip").style.transform = "translateX(-" + at + ")"; $("tip").textContent = fmt(tipT);
       }
-      track.setAttribute("aria-valuemax", d.toFixed(1)); track.setAttribute("aria-valuenow", t.toFixed(1)); track.setAttribute("aria-valuetext", fmt(t));
+      $("head").setAttribute("aria-valuemax", d.toFixed(1)); $("head").setAttribute("aria-valuenow", t.toFixed(1)); $("head").setAttribute("aria-valuetext", fmt(t));
       if (video.paused !== wasPaused) {
         wasPaused = video.paused;
         setIcon($("play"), wasPaused ? "play" : "pause"); $("play").setAttribute("aria-label", wasPaused ? "Play" : "Pause");
       }
       markNow();
     };
+    marks = videoMarks({ video, track, tools: $("markTools"), input: $("body"), discard: $("discard"), fps: FPS, changed: tick, notice: toast });
     video.addEventListener("timeupdate", tick); video.addEventListener("seeked", tick);
     video.addEventListener("play", tick); video.addEventListener("pause", tick);
     video.addEventListener("loadedmetadata", () => { tick(); render(); });
@@ -1560,11 +1688,19 @@ function setupMedia(type, filename) {
       const onMarker = !cancelled && s.marker && !s.moved;
       pendingSeek = null; video.currentTime = onMarker ? Number(s.marker.dataset.t) : s.t;
       if (s.wasPlaying && !onMarker) video.play();
-      if (onMarker) focusNote(s.marker.dataset.id, false);
+      tappedMarker = onMarker ? s.marker.dataset.id : null;
       tick();
     };
+    // Scrolling on pointerup would move the picture under the pending touch click and play it.
+    track.addEventListener("click", () => {
+      if (tappedMarker === null) return;
+      const note = notes.find(n => String(n.id) === tappedMarker);
+      tappedMarker = null;
+      if (note) inspectNote(note);
+    });
     track.addEventListener("pointerdown", (e) => {
       if (!video.duration || e.button > 0 || scrub) return;
+      tappedMarker = null;
       e.preventDefault();
       track.setPointerCapture(e.pointerId);
       scrub = { id: e.pointerId, x: e.clientX, moved: false, t: timeAt(e.clientX), wasPlaying: !video.paused, marker: e.target.closest(".marker") };
@@ -1599,6 +1735,7 @@ function setupMedia(type, filename) {
       if (key === ",") step(-1);
       if (key === ".") step(1);
       if (e.metaKey || e.ctrlKey || e.altKey) return; // ⌘← is the browser's Back
+      if (marks.key(key)) { e.preventDefault(); return; }
       if (key === "k") toggle();
       if (key === "j") jump(-5);
       if (key === "l") jump(5);

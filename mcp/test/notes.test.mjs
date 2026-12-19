@@ -29,11 +29,12 @@ const ok = ({ data, error }) => {
 };
 const addTask = async (title) =>
   ok(await db.from("tasks").insert({ title, kind: "agent", status: "in_progress", team_id: team.id, source: "notes-test" }).select().single());
-async function publish(title, query = "") {
+async function publish(title, query = "", type = "text/plain") {
   const task = await addTask(title);
-  const res = await fetch(`${BASE}/api/publish?task=${task.id}&filename=cut.txt&title=${encodeURIComponent(title)}${query}`, {
+  const filename = type === "video/mp4" ? "cut.mp4" : "cut.txt";
+  const res = await fetch(`${BASE}/api/publish?task=${task.id}&filename=${filename}&title=${encodeURIComponent(title)}${query}`, {
     method: "PUT",
-    headers: { authorization: `Bearer ${UPLOAD}`, "content-type": "text/plain" },
+    headers: { authorization: `Bearer ${UPLOAD}`, "content-type": type },
     body: title,
   });
   const body = await res.json();
@@ -197,6 +198,73 @@ test("the agent is handed the notes as they stood at the decision, and after it 
   // A note added after the decision is read-only as well: the review stays decided.
   const late = (await addNote(r.token, SAM, { body: "One more thing" })).body;
   assert.equal((await edit(r.token, late.id, SAM, { body: "Changed" })).status, 409);
+});
+
+test("a marked range survives a retry, reload and text edit, then goes to the agent once", async () => {
+  const r = await publish("Marked cut", "", "video/mp4");
+  const drawing = [[[0.12, 0.25], [0.5, 0.75]], [[1, 1], [0, 0]]];
+  const input = { body: "Here", timecode: 1.25, timecode_end: 2.5, drawing, still: STILL, client_key: key() };
+  const made = await addNote(r.token, SAM, input);
+  assert.equal(made.status, 200, made.text);
+  const note = made.body;
+  assert.deepEqual((await addNote(r.token, SAM, input)).body, note);
+  assert.deepEqual((await notesOf(r.token, SAM)), [note]);
+  assert.deepEqual([note.timecode, note.timecode_end, note.drawing], [1.25, 2.5, drawing]);
+  const picture = await fetch(BASE + new URL(note.still_url).pathname);
+  assert.equal(picture.status, 200);
+  assert.equal(Buffer.from(await picture.arrayBuffer()).toString("base64"), STILL.split(",")[1]);
+
+  const changed = await edit(r.token, note.id, SAM, { body: "Move up", drawing: [], timecode_end: 8 });
+  assert.equal(changed.status, 200, changed.text);
+  assert.deepEqual([changed.body.timecode_end, changed.body.drawing, changed.body.still_url], [2.5, drawing, note.still_url]);
+  assert.equal((await remove(r.token, note.id, ALEX)).status, 403);
+  const rangeOnly = await addNote(r.token, SAM, { body: "Fade", timecode: 59.999, timecode_end: 60.04 });
+  assert.equal(rangeOnly.status, 200, rangeOnly.text);
+  assert.equal(rangeOnly.body.drawing, null);
+  const decision = { client_key: key() };
+  for (let i = 0; i < 2; i++) assert.equal((await decide(r.token, SAM, "changes", decision)).status, 200);
+  const sent = await decisionsOf(r.task.id);
+  assert.deepEqual(sent.map(n => n.body), [
+    'Changes requested on "Marked cut".\n\nNotes:\n- [0:01.25–0:02.50] Move up marked frame: ' + note.still_url + '\n- [1:00.00–1:00.04] Fade',
+  ]);
+});
+
+test("a drawing can stand alone on one frame, and deleting it removes the picture", async () => {
+  const r = await publish("Single frame", "", "video/mp4");
+  const drawing = [[[0, 1], [0.9999, 0]]];
+  const made = await addNote(r.token, SAM, { body: "See the marked frame.", timecode: 0, drawing, still: STILL });
+  assert.equal(made.status, 200, made.text);
+  const note = made.body;
+  assert.deepEqual([note.timecode, note.timecode_end, note.drawing], [0, null, drawing]);
+  assert.equal((await remove(r.token, note.id, SAM)).status, 200);
+  assert.equal((await fetch(BASE + new URL(note.still_url).pathname)).status, 404);
+  assert.deepEqual(await notesOf(r.token), []);
+  const kept = await addNote(r.token, SAM, { body: "Raise it", timecode: 1.03, drawing, still: STILL });
+  assert.equal(kept.status, 200, kept.text);
+  assert.equal((await decide(r.token, SAM, "approve")).status, 200);
+  const [sent] = await decisionsOf(r.task.id);
+  assert.equal(sent.body, 'Approved "Single frame".\n\nNotes:\n- [0:01.03] Raise it marked frame: ' + kept.body.still_url);
+});
+
+test("reject invalid ranges and drawings without silently dropping feedback", async () => {
+  const r = await publish("Check the range", "", "video/mp4");
+  const line = [[0, 0], [1, 1]];
+  const drawing = [line];
+  for (const bad of [
+    { timecode: null, timecode_end: 2 }, { timecode: -1, drawing, still: STILL },
+    ...[0, 1, 1.000000001, 1000001, true, "2", []].map(timecode_end => ({ timecode_end })),
+    ...[[], "pen", [[]], [[[0, 0]]], [[[true, 0], [1, 1]]], [[[1.1, 0], [1, 1]]], [[[0, 1, 2], [0, 1]]],
+      Array(33).fill(line), [Array(513).fill([0, 0])], Array(9).fill(Array(512).fill([0, 1]))].map(drawing => ({ drawing, still: STILL })),
+    { drawing }, { drawing, still: "data:image/jpeg;base64,YWJj" }, { drawing, still: "data:image/jpeg;base64,???" },
+  ]) {
+    const res = await addNote(r.token, SAM, { body: "Check", timecode: 1, ...bad });
+    assert.equal(res.status, 400, res.text.slice(0, 180));
+    assert.ok(res.body.error);
+  }
+  assert.deepEqual(await notesOf(r.token), []);
+  const text = await publish("Text");
+  assert.equal((await addNote(text.token, SAM, { body: "Check", timecode: 0, timecode_end: 1 })).status, 400);
+  assert.equal((await addNote(text.token, SAM, { body: "Check", timecode: 1, drawing, still: STILL })).status, 400);
 });
 
 test("a new note is checked before anything is stored, and a bad request is answered in JSON", async () => {
