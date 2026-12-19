@@ -1369,7 +1369,7 @@ async function add() {
   if (!notes.some((n) => n.id === saved.id)) notes.push(saved);
   notes.sort((a, b) => (a.timecode ?? -1) - (b.timecode ?? -1));
   $("body").value = "";
-  if (marks) { marks.restore(null); marks.show(videoMark(saved)); }
+  if (marks) { marks.restore(null); marks.show(videoMark(saved), false); }
   // The comment is in; only its picture of the frame isn't, and the timecode still says where it is.
   $("addState").textContent = saved.still_failed ? "Comment saved, but the frame capture wasn’t." : "";
   setPending(null); render();
@@ -1601,7 +1601,7 @@ function setupMedia(type, filename) {
     $("body").placeholder = "Leave a comment at this frame (Enter sends)";
     const track = $("track");
     // While a finger or mouse drags the timeline, the time shown is where it is, not where the video has got to.
-    let scrub = null, hoverT = null, wasPaused = null;
+    let scrub = null, hoverT = null, wasPaused = null, tappedMarker = null;
     const tick = () => {
       const t = scrub ? scrub.t : video.currentTime, d = video.duration || 0, pct = (100 * t / (d || 1)) + "%";
       $("clock").textContent = fmt(t) + " / " + fmt(d);
@@ -1688,14 +1688,19 @@ function setupMedia(type, filename) {
       const onMarker = !cancelled && s.marker && !s.moved;
       pendingSeek = null; video.currentTime = onMarker ? Number(s.marker.dataset.t) : s.t;
       if (s.wasPlaying && !onMarker) video.play();
-      if (onMarker) {
-        const n = notes.find(n => String(n.id) === s.marker.dataset.id);
-        if (n) inspectNote(n);
-      }
+      tappedMarker = onMarker ? s.marker.dataset.id : null;
       tick();
     };
+    // Scrolling on pointerup would move the picture under the pending touch click and play it.
+    track.addEventListener("click", () => {
+      if (tappedMarker === null) return;
+      const note = notes.find(n => String(n.id) === tappedMarker);
+      tappedMarker = null;
+      if (note) inspectNote(note);
+    });
     track.addEventListener("pointerdown", (e) => {
       if (!video.duration || e.button > 0 || scrub) return;
+      tappedMarker = null;
       e.preventDefault();
       track.setPointerCapture(e.pointerId);
       scrub = { id: e.pointerId, x: e.clientX, moved: false, t: timeAt(e.clientX), wasPlaying: !video.paused, marker: e.target.closest(".marker") };

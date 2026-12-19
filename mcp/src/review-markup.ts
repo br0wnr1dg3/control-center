@@ -120,6 +120,11 @@ function videoMarks({video, track, tools, input, discard, fps, changed, notice})
     video.pause();
     if (ready() && Math.abs(video.currentTime - t) > 0.0001) video.currentTime = t;
   };
+  // On small screens, a note or the toolbar can still be visible when the picture is not.
+  function revealPicture() {
+    const rect = video.getBoundingClientRect();
+    if (rect.top < 0 || rect.bottom > innerHeight) video.scrollIntoView({block: "start"});
+  }
   function fitLayer() {
     if (!ready() || !video.clientWidth || !video.clientHeight) return;
     const scale = Math.min(video.clientWidth / video.videoWidth, video.clientHeight / video.videoHeight);
@@ -179,6 +184,7 @@ function videoMarks({video, track, tools, input, discard, fps, changed, notice})
     tool = next === tool ? null : next;
     if (tool) { start = time(); pick(start); }
     update();
+    if (tool) revealPicture();
   }
   for (const [b, name] of [[pen, "pen"], [circle, "circle"], [arrow, "arrow"]]) {
     b.dataset.tool = name;
@@ -319,6 +325,7 @@ function videoMarks({video, track, tools, input, discard, fps, changed, notice})
     const target = { end: Math.min(b, video.duration), last: a };
     playingTo = target;
     sync();
+    revealPicture();
     const stop = () => {
       if (playingTo !== target) return;
       // Also stop if a looping player has already wrapped past the file's end.
@@ -358,12 +365,13 @@ function videoMarks({video, track, tools, input, discard, fps, changed, notice})
     restore(null);
     input.dispatchEvent(new Event("input"));
   };
-  function show(mark) {
+  function show(mark, reveal = true) {
     if (!ready()) return;
     selected = mark;
     tool = null;
     pick(mark.t);
     sync();
+    if (reveal) revealPicture();
   }
   video.addEventListener("loadedmetadata", () => {
     if (start !== null) pick(start);
