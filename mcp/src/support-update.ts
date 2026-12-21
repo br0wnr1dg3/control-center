@@ -1,4 +1,4 @@
-// The end-of-day support update. CGS adds new engineering work and outstanding approvals daily.
+// The end-of-day support update for teams outside the CGS email digest.
 // On weekday evenings, one Slack post per team listing every support
 // thread still open and where it stands, and what was resolved since the last one. A reply drafted and
 // not sent is the step that waits on a person, so those come first, and one left more than a working
@@ -30,11 +30,7 @@ type Item = {
   inbox: string;
   thread: string;
 };
-type Engineering = {
-  task: number; title: string; created: string; status: string; fresh: boolean; pending: boolean;
-  id: string | null; url: string | null; support: string | null; support_url: string | null;
-};
-type Claimed = { team_key: string; team_name: string; items: Item[]; engineering?: Engineering[] };
+type Claimed = { team_key: string; team_name: string; items: Item[] };
 
 const AGENTMAIL_CONSOLE = "https://console.agentmail.to";
 const LISTED = 15;
@@ -51,7 +47,6 @@ export function updateDue(now: Date, env: Pick<UpdateEnv, "TIMEZONE" | "SUPPORT_
   const hour = Number(env.SUPPORT_UPDATE_HOUR || 18);
   return {
     due: days.includes(String(weekday)) && Number(parts.hour) >= hour,
-    daily: Number(parts.hour) >= hour,
     day: now.toLocaleDateString("en-CA", { timeZone: env.TIMEZONE }),
     // Since the last update: a day back, and on a Monday over the weekend too.
     since: new Date(now.getTime() - (weekday === 1 ? 72 : 24) * HOUR),
@@ -66,25 +61,6 @@ const ago = (iso: string, now: Date) => {
   return days === 1 ? "yesterday" : `${days} days ago`;
 };
 
-function engineeringLines(tickets: Engineering[], now: Date) {
-  const fresh = tickets.filter(t => t.fresh);
-  const waiting = tickets.filter(t => t.status === "new");
-  const older = waiting.filter(t => !t.fresh);
-  const link = (id: string | null, url: string | null) =>
-    id && url?.startsWith("https://linear.app/") ? `<${url}|${escape(id)}>` : escape(id ?? "Sync pending");
-  const line = (t: Engineering) => {
-    const status = t.pending ? "waiting for Linear" : t.status === "new" ? "needs approval" :
-      t.status === "ready" ? "approved" : t.status.replace(/_/g, " ");
-    const source = t.support ? " · " + link(t.support, t.support_url) : "";
-    return `• ${link(t.id,t.url)} ${escape(t.title.replace(/\s+/g," ").slice(0,110))}${source} · ${status}${t.fresh ? "" : " · opened " + ago(t.created, now)}`;
-  };
-  const lines = [`*Engineering* · ${fresh.length} new · ${waiting.length} awaiting approval`];
-  if (fresh.length) lines.push("*Created since the last report*", ...fresh.map(line));
-  if (older.length) lines.push("*Still awaiting approval*", ...older.map(line));
-  if (waiting.length) lines.push("Review each change in Control Center. Move New to Ready to approve it.");
-  return lines;
-}
-
 export function updateMessage(u: Claimed, now: Date, since: Date, env: Pick<UpdateEnv, "AGENTMAIL_CONSOLE_URL"> = {}) {
   const name = (i: Item) => (i.url ? `<${i.url}|${escape(i.identifier ?? `CC-${i.task}`)}>` : `CC-${i.task}`);
   const base = (i: Item) => `• ${name(i)} ${escape(i.title)}${i.from ? ` · from ${escape(i.from)}` : ""}`;
@@ -92,34 +68,6 @@ export function updateMessage(u: Claimed, now: Date, since: Date, env: Pick<Upda
   // A thread nobody has started is either waiting for a go-ahead or queued for an agent, which isn't a decision.
   const group = (i: Item) => (i.status === "New" ? (i.held ? "New" : "Investigating") : i.status);
   const oldestDraft = (a: Item, b: Item) => Date.parse(a.drafted_at ?? "") - Date.parse(b.drafted_at ?? "");
-  if (u.items.every(i => i.team === "CGS")) {
-    const phase = (i: Item) => i.desk?.phase ?? group(i);
-    const open = u.items.filter(i => !["Resolved", "No action"].includes(phase(i)));
-    const drafts = open.filter(i => i.drafted_at && !["Needs decision", "On hold", "Waiting on client"].includes(phase(i))).sort(oldestDraft);
-    const approvals = new Set(u.engineering?.filter(t => t.status === "new" && t.support).map(t => t.support));
-    const decisions = open.filter(i => !drafts.includes(i) && !(approvals.has(i.identifier) && i.desk?.action.startsWith("Review engineering")) && (i.held || i.desk?.flags.includes("Needs action") || (!i.desk && i.owed)))
-      .sort((a,b) => Number(b.desk?.flags.includes("Stuck") ?? false) - Number(a.desk?.flags.includes("Stuck") ?? false));
-    const label = (i: Item) => i.identifier ? name(i) : "New request";
-    const title = (i: Item) => escape(i.title.replace(/^(Bug|Question|Request|Support): /, "").slice(0, 70));
-    const lines = ["*CGC Tech Support* · " + open.length + " open", ...engineeringLines(u.engineering ?? [],now)];
-    if (decisions.length) {
-      lines.push("*Needs attention (" + decisions.length + ")*");
-      for (const i of decisions.slice(0, 4)) {
-        const action = i.desk?.action ?? (i.held ? i.unverified ? "Verify sender" : "Decide whether to start" : "Check promised update");
-        lines.push(`• ${label(i)} ${title(i)} — ${escape(action)}`);
-      }
-      if (decisions.length > 4) lines.push(`+ ${decisions.length - 4} more in Linear`);
-    }
-    if (drafts.length) {
-      lines.push(`*${drafts.length} ${drafts.length === 1 ? "reply" : "replies"} to review* · oldest drafted ${ago(drafts[0].drafted_at!,now)}`);
-      for (const i of drafts.slice(0,3)) lines.push(`• ${label(i)} ${title(i)} · ${thread(i).replace("|Open in AgentMail>", i.desk?.stale || Date.parse(i.drafted_at!) < since.getTime() ? "|Recheck draft>" : "|Review draft>")}`);
-    }
-    const count = (...names: string[]) => open.filter(i => names.includes(phase(i))).length;
-    lines.push(`${count("With engineering","In development","In testing")} with engineering · ${count("Waiting on client")} waiting on customer · ${count("On hold")} on hold · ${u.items.filter(i => phase(i) === "Resolved").length} resolved`);
-    const workspace = u.items.find(i=>i.url)?.url?.match(/^https:\/\/linear\.app\/[\w-]+/)?.[0];
-    if (workspace) lines.push(`<${workspace}/team/CGS/all|Open support board>`);
-    return { text: lines.join("\n"), unfurl_links: false };
-  }
   const sections: [Item["status"], string, (i: Item) => string][] = [
     [
       "Reply ready",
@@ -143,68 +91,62 @@ export function updateMessage(u: Claimed, now: Date, since: Date, env: Pick<Upda
   return { text: lines.join("\n"), unfurl_links: false };
 }
 
-export async function announceSupportUpdates(env: UpdateEnv, now = new Date()) {
-  const urls = slackWebhooks(env);
+export async function announceSupportUpdates(env: UpdateEnv, urls: Record<string, string>, now: Date) {
   if (!Object.keys(urls).length) return 0;
-  const { due, daily, day, since } = updateDue(now, env);
-  const briefed=await briefCGS(env,now).catch(()=>{console.error("CGS briefing unavailable");return 0});
-  if (!daily) return briefed;
-  const { data, error } = await serviceClient(env).rpc("claim_support_digest", { p_day: day, p_since: since.toISOString(), p_cgs_only: !due });
-  if (error) {
-    console.error("slack: claiming support updates failed:", error.message);
-    return 0;
-  }
-  let sent = briefed;
+  const { due, day, since } = updateDue(now, env);
+  if (!due) return 0;
+  const { data, error } = await serviceClient(env).rpc("claim_support_digest", {
+    p_day: day, p_since: since.toISOString(), p_cgs_only: false,
+  });
+  if (error) throw error;
+  let sent = 0;
   for (const u of (data ?? []) as Claimed[]) {
-    if(u.items.every(i=>i.team==="CGS"))continue;
-    u.items=u.items.filter(i=>i.team!=="CGS");
-    u.engineering=[];
     const url = urls[u.team_key.toLowerCase()] ?? urls["*"];
-    const engineering = u.engineering ?? [];
-    if (!url || (!engineering.length && (!due || !u.items.length))) continue;
-    const message = !due || !u.items.length
-      ? { text: ["*CGC Tech Support*", ...engineeringLines(engineering, now)].join("\n"), unfurl_links: false }
-      : updateMessage(u, now, since, env);
-    if (await postToSlack(url, message, `support update for ${u.team_key}`)) sent++;
+    u.items = u.items.filter(i => i.team !== "CGS");
+    if (!url || !u.items.length) continue;
+    if (await postToSlack(url, updateMessage(u, now, since, env), `support update for ${u.team_key}`)) sent++;
   }
   return sent;
 }
 
-// The same action and owner as the shared board, once per Pacific review window.
 export function reviewSlot(now:Date){
  const zone="America/Los_Angeles";
- const parts=Object.fromEntries(new Intl.DateTimeFormat("en-US",{timeZone:zone,hourCycle:"h23",hour:"numeric",minute:"numeric"}).formatToParts(now).map(p=>[p.type,p.value]));
+ const parts=Object.fromEntries(new Intl.DateTimeFormat("en-US",{timeZone:zone,weekday:"short",hourCycle:"h23",hour:"numeric",minute:"numeric"}).formatToParts(now).map(p=>[p.type,p.value]));
  const slot=Number(parts.hour);
+ if(["Sat","Sun"].includes(parts.weekday))return;
  if(![8,11,17].includes(slot)||Number(parts.minute)>14)return;
  return {slot,day:now.toLocaleDateString("en-CA",{timeZone:zone})};
 }
-type CaseRow={desired?:string;identifier:string|null;url:string|null;title:string;state:string;desk:{phase:string;owner:string;action:string;request?:string;flags:string[]}|null};
-export function briefingText(rows:CaseRow[],tickets:Engineering[],slot:number){
- const open=rows.filter(r=>!["Resolved","No action"].includes(r.desk?.phase??r.state??r.desired));
- const sections=new Map<string,string[]>();
- for(const r of open){
-  const d=r.desk;
-  const phase=d?.phase??r.state??r.desired??"New";
-  const group=phase==="On hold"?"On hold":/^Waiting on/.test(phase)?"Waiting on customer":d?.owner==="Chris"?"Chris":!d||d.flags.includes("Needs action")||phase==="Testing"?"Waqqas":"In progress";
-  const link=r.url?.startsWith("https://linear.app/")?`<${r.url}|${r.identifier}>`:"Sync pending";
-  const detail=d?.action??"Check the new request in Linear";
-  const line="• "+link+" "+escape((d?.request||r.title).replace(/\s+/g," ").slice(0,85))+" — "+escape(detail.slice(0,170));
-  sections.set(group,[...(sections.get(group)??[]),line]);
- }
- const count=(sections.get("Chris")?.length??0)+(sections.get("Waqqas")?.length??0);
- const lines=[`*CGC Tech Support · ${slot===8?"Morning":slot===11?"Midday":"Evening"}* · ${open.length} open · ${count} need attention`];
- for(const group of ["Chris","Waqqas","In progress","Waiting on customer","On hold"]){
-  const items=sections.get(group);
-  if(items)lines.push("*"+group+"*",...items);
- }
- if(slot===17&&tickets.length){
-   lines.push("*Engineering · "+tickets.filter(t=>t.fresh).length+" new in 24h · "+tickets.filter(t=>t.status==="new").length+" awaiting approval*");
-   for(const t of tickets)lines.push("• "+(t.url&&t.id?`<${t.url}|${t.id}>`:"Sync pending")+" "+escape(t.title.slice(0,100))+" · "+(t.status==="new"?"needs approval":t.status==="ready"?"approved":t.status.replaceAll("_"," ")));
- }
- const workspace=rows.find(r=>r.url)?.url?.match(/^https:\/\/linear\.app\/[\w-]+/)?.[0];
- if(workspace)lines.push("<"+workspace+"/team/CGS/all|Open the board>");
- return lines.join("\n");
+type CaseRow = {
+  identifier: string | null; url: string | null; title: string; state: string | null;
+  status: string; labels: string[]; drafted_at: string | null; reviewer_state: string | null;
+  inbox_id: string; thread_id: string;
+  desk: { phase: string; request?: string; restriction?: string; stale?: boolean } | null;
+};
+
+export function briefingText(rows: CaseRow[], slot: number, consoleUrl = AGENTMAIL_CONSOLE) {
+  const drafts: string[] = [], questions: string[] = [];
+  for (const r of rows) {
+    const phase = r.reviewer_state ?? r.desk?.phase ?? r.state ?? "";
+    if (["done", "cancelled"].includes(r.status) ||
+        ["Resolved", "No action", "On hold", "Waiting on client", "Waiting on customer"].includes(phase)) continue;
+    const issue = r.identifier && r.url?.startsWith("https://linear.app/") ? `<${r.url}|${r.identifier}> ` : "";
+    const subject = escape((r.desk?.request || r.title).replace(/\s+/g, " ").slice(0, 95));
+    const thread = consoleUrl + "/dashboard/inboxes/" + encodeURIComponent(r.inbox_id) + "?view=inbox&thread=" + encodeURIComponent(r.thread_id);
+    const line = (action: string, target = thread) => `• ${issue}${subject} · <${target}|${action}>`;
+    const decision = issue ? r.url! : thread;
+    if (r.status === "needs_you") questions.push(line("Agent has a question", decision));
+    else if (r.status === "new" && r.labels.includes("needs-triage")) questions.push(line("Check what’s needed", decision));
+    else if (r.drafted_at && !r.desk?.restriction && !r.labels.includes("unverified-sender"))
+      drafts.push(line(r.desk?.stale ? "Recheck draft" : "Review draft"));
+  }
+  if (!drafts.length && !questions.length) return "";
+  const lines = [`*CGC Tech Support · ${slot === 8 ? "Morning" : slot === 11 ? "Midday" : "Evening"}*`];
+  if (drafts.length) lines.push(`*Review and send (${drafts.length})*`, ...drafts);
+  if (questions.length) lines.push(`*Needs your input (${questions.length})*`, ...questions);
+  return lines.join("\n");
 }
+
 export async function briefCGS(env:UpdateEnv,now:Date){
  const window=reviewSlot(now);
  if(!window)return 0;
@@ -217,12 +159,10 @@ export async function briefCGS(env:UpdateEnv,now:Date){
    if(!url)continue;
    const key={team_id:entry.team_id,...window};
    if((await db.from("cgs_briefings").select("day").match(key).maybeSingle()).data)continue;
-   const rows=await db.from("support_threads").select("identifier,url,title,state,desired,desk").eq("team_id",entry.team_id).eq("linear_team","CGS").order("task_id");
+   const rows=await db.from("support_threads").select("identifier,url,title,state,status,labels,drafted_at,reviewer_state,inbox_id,thread_id,desk").eq("team_id",entry.team_id).eq("linear_team","CGS").order("task_id");
    if(rows.error)continue;
-   const tickets=window.slot===17?await db.rpc("support_engineering_report",{p_team:entry.team_id,p_from:new Date(now.getTime()-24*HOUR).toISOString(),p_until:now.toISOString()}):null;
-   if(tickets?.error)continue;
-   if((await db.from("cgs_briefings").insert(key)).error)continue;
-   const text=briefingText(rows.data,tickets?.data??[],window.slot);
+   const text = briefingText(rows.data, window.slot, env.AGENTMAIL_CONSOLE_URL);
+   if ((await db.from("cgs_briefings").insert(key)).error || !text) continue;
    if(await postToSlack(url,{text},"CGS review")){
      sent++;
      await db.from("cgs_briefings").update({sent_at:now.toISOString()}).match(key);

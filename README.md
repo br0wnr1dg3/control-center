@@ -273,7 +273,9 @@ MCP tools: `add_webhook`, `list_webhooks`, `test_webhook`, `pause_webhook`, `res
 
 ## Slack (`mcp/src/slack.ts`)
 
-For tasks that report progress to Linear, agent questions and handoffs stay in Linear and Control Center. Other tasks still announce questions and handoffs in Slack. Approvals, draft reviews, stalled sessions and urgent support alerts keep their existing routing. Scheduled reports are separate. Triggers already write these as `notifications` whichever client caused them, so the Worker's cron only claims the new ones each minute (`claim_slack_notifications`) and posts them; a post that fails is logged, not retried. It is one-way: nothing in Slack acts on a task.
+The CGS support channel is reserved for email review. At 8 AM, 11 AM and 5 PM Pacific on weekdays it receives one message if drafts or support questions are waiting. A webhook shared with that channel follows the same rule. The PR sweep still runs independently.
+
+For other channels, when tasks report progress to Linear, agent questions and handoffs stay in Linear and Control Center. Other tasks still announce questions and handoffs in Slack. Approvals, draft reviews, stalled sessions and urgent support alerts keep their existing routing. Scheduled reports are separate. Triggers already write these as `notifications` whichever client caused them, so the Worker's cron only claims the new ones each minute (`claim_slack_notifications`) and posts them; a post that fails is logged, not retried. It is one-way: nothing in Slack acts on a task.
 
 Set it up with an [incoming webhook](https://api.slack.com/messaging/webhooks) per channel and one secret, JSON from team key to webhook URL, with `"*"` for every team not named:
 

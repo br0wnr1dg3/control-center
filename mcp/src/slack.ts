@@ -103,8 +103,24 @@ export async function postToSlack(url: string, message: { text: string }, what: 
   }
 }
 
-export async function announce(env: SlackEnv) {
+// Reserve support webhooks for the scheduled email digest, including any wildcard
+// or alias that points at the same webhook. Keep claiming muted events as usual.
+export async function regularDestinations(env: SlackEnv) {
   const urls = slackWebhooks(env);
+  if (!Object.keys(urls).length) return {};
+  const { data, error } = await serviceClient(env).from("support_inboxes").select("teams(key)").eq("linear_team", "CGS");
+  if (error) throw error;
+  const reserved = new Set(data.map(({ teams }) => {
+    const team = Array.isArray(teams) ? teams[0] : teams;
+    return urls[team?.key?.toLowerCase()] ?? urls["*"];
+  }));
+  for (const [key, url] of Object.entries(urls)) {
+    if (reserved.has(url)) urls[key] = ""; // Prevent fallback to another channel.
+  }
+  return urls;
+}
+
+export async function announce(env: SlackEnv, urls: Record<string, string>) {
   if (!Object.keys(urls).length) return 0;
   const { data, error } = await serviceClient(env).rpc("claim_slack_notifications", { p_limit: 20 });
   if (error) {

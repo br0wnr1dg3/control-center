@@ -8,6 +8,8 @@ Open the [shared Linear board](https://linear.app/the-residence/team/CGS/all). S
 | 11 AM | Waqqas | Testing, outstanding work and customer replies |
 | 5 PM | Chris | Engineering approvals, email approvals and unresolved requests |
 
+Slack posts only at the three weekday check-ins above, and only if a support email needs attention. **Review and send** links to unsent drafts in AgentMail. **Needs your input** lists emails the agent could not classify or has a question about. Open the ticket number to respond in Linear. Keep checking the board for testing, engineering approvals and other work even when Slack is quiet.
+
 ## What does the ticket need?
 
 1. **Missing information?** Ask a question under the latest Tech Support comment. Use **Investigate** for a fresh read-only check. An unverified requester needs a verified message from an approved address before the runner can act.

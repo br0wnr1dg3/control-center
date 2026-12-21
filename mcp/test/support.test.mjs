@@ -690,23 +690,39 @@ test("CGS requires explicit approval even for a listed approver and reports new 
   const folder=await mkdtemp(tmpdir()+"/cgs-brief-");
   const output=folder+"/test.cjs";
   await writeFile(output,bundle.outputFiles[0].text);
-  const {reviewSlot,briefCGS}=(await import(output)).default;
+  const {reviewSlot,briefCGS,briefingText}=(await import(output)).default;
   await rm(folder,{recursive:true});
   assert.equal(reviewSlot(new Date("2026-07-01T15:00:00Z")).slot,8);
   assert.equal(reviewSlot(new Date("2026-12-01T19:00:00Z")).slot,11);
   assert.equal(reviewSlot(new Date("2026-12-01T21:00:00Z")),undefined);
-  const evening=new Date();
-  evening.setUTCHours(0,0,0,0);
-  while(evening.getTime()<Date.now()||reviewSlot(evening)?.slot!==17)evening.setUTCHours(evening.getUTCHours()+1);
+  for (const when of ["2026-12-19T16:00Z", "2026-12-20T19:00Z", "2026-12-21T01:00Z", "2026-12-21T16:15Z"]) {
+    assert.equal(reviewSlot(new Date(when)), undefined);
+  }
+  const evening = new Date("2030-01-12T01:00Z"); // Friday evening Pacific
+  const sample = {title:"Question", status:"ready", labels:[], desk:{phase:"Needs review"}};
+  const draft = {...sample, drafted_at:"2026-12-18"};
+  assert.equal(briefingText([sample, {...draft, reviewer_state:"On hold"}, {...draft,status:"done"},
+    {...draft,desk:{restriction:"Blocked"}}, {...sample,status:"new",labels:["unverified-sender"]}], 8), "");
+  assert.match(briefingText([{...draft,status:"needs_you"}], 8), /Needs your input.*\n.*Agent has a question/);
+  const unsure = await send({subject:"Unclear request",text:"Maybe something is off with the report, not sure."});
+  const reply = await send({subject:"Draft for review",text:"How do I export the list of coaches?"});
+  assert.equal((await tool("draft_reply",{id:reply.task.id,body:"Use Export."})).isError,false);
+  ok(await db.rpc("ensure_support_tickets"));
+  ok(await db.from("notifications").insert({task_id:task.id, kind:"stalled",body:"Session stalled"}));
+  ok(await db.from("pr_reports").insert({team_id:team.id,day:"2030-01-11",items:[]}));
+  slack.length=0;
+  await fetch(BASE+"/__scheduled");
+  assert.ok(slack.every(t=>t.startsWith("*CGC Tech Support ·")), slack.join("\n"));
+  assert.equal(ok(await db.from("tasks").select("status").eq("id",unsure.task.id).single()).status,"new");
   const brief=()=>briefCGS({SUPABASE_URL:DB_URL,SUPABASE_SERVICE_ROLE_KEY:KEY,SLACK_WEBHOOKS:JSON.stringify({[TEAM]:"http://localhost:8799/slack"})},evening);
   slack.length=0;
   await brief();await brief();
   const digest=slack.find(s=>s.startsWith("*CGC Tech Support · Evening*"));
-  assert.match(digest,/CGS-333.*CSV error.*Verify on staging/);
-  assert.doesNotMatch(digest,/CC-\d+/);
-  assert.match(digest,/1 new in 24h · 1 awaiting approval/);
-  assert.match(digest,/CGC-101.*Repair CSV.*approved/);
-  assert.match(digest,/CGC-102.*New field.*needs approval/);
+  assert.match(digest,/Review and send/);
+  assert.match(digest,/Draft for review.*Review draft/);
+  assert.match(digest,/Needs your input/);
+  assert.match(digest,/Unclear request.*Check what’s needed/);
+  assert.doesNotMatch(digest,/CGS-333|Verify on staging|Engineering|CGC-10[12]|CC-\d+/);
   assert.equal(slack.filter(s=>s.startsWith("*CGC Tech Support · Evening*")).length,1);
   await fetch(BASE+"/__scheduled");
   const weekend = {p_day:"2099-01-10",p_since:new Date().toISOString(),p_cgs_only:true};

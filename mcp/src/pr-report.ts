@@ -11,7 +11,7 @@
 
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { database, escapeHtml, PAGE_HEADERS, type ReviewEnv } from "./review-shared";
-import { postToSlack, slackWebhooks, type SlackEnv } from "./slack";
+import { postToSlack, type SlackEnv } from "./slack";
 
 type Item = {
   repo: string;
@@ -228,8 +228,7 @@ export function reportMessage(r: Claimed, publicUrl: string) {
   return { text: lines.join("\n"), unfurl_links: false };
 }
 
-export async function announceReports(env: SlackEnv & { PUBLIC_URL: string }) {
-  const urls = slackWebhooks(env);
+export async function announceReports(env: SlackEnv & { PUBLIC_URL: string }, urls: Record<string, string>) {
   if (!Object.keys(urls).length) return 0;
   const { data, error } = await database(env as unknown as ReviewEnv).rpc("claim_pr_reports", { p_limit: 5 });
   if (error) {
