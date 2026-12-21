@@ -1,3 +1,4 @@
+// The claim excludes questions and ordinary handoffs already routed to Linear.
 // Slack: what lands in the owner's inbox to review is also announced in a channel. A hand-back (a draft
 // reply waiting to be sent, or work an agent finished its part of), a task waiting for approval, an
 // agent's question and a stalled session; comments and finished tasks stay in the app.

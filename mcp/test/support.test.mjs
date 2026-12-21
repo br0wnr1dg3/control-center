@@ -516,6 +516,31 @@ test("Slack hears of a draft to review and of mail waiting for approval, once ea
   assert.equal(slack.filter((t) => t.includes(`CC-${task.id} `)).length, 1, "claimed, so not posted again");
 });
 
+test("Linear gets questions and handoffs while Slack still gets stalls and unlinked questions", async () => {
+  const cron = () => fetch(`${BASE}/__scheduled`).then((r) => r.text());
+  await cron();
+  slack.length = 0;
+  const create = async (external_ref) => ok(await db.from("tasks").insert({
+    title: "Chat routing", team_id: team.id, kind: "agent", status: "ready", external_ref,
+  }).select().single());
+  const linked = await create({ source: "linear", linear_id: crypto.randomUUID(), id: "TEST-1" });
+  const plain = await create(null);
+  for (const task of [linked, plain]) {
+    ok(await db.from("tasks").update({ status: "needs_you", question: "Which option?" }).eq("id", task.id));
+  }
+  ok(await db.from("tasks").update({ kind: "human", status: "ready", question: null }).eq("id", linked.id));
+  ok(await db.from("notifications").insert({ task_id: linked.id, kind: "stalled", body: "Session stalled" }));
+  await cron();
+  const posts = (task) => slack.filter((s) => s.includes(`CC-${task.id} `));
+  assert.equal(posts(linked).length, 1);
+  assert.match(posts(linked)[0], /A session stalled/);
+  assert.match(posts(plain)[0], /An agent needs your answer/);
+  const rows = ok(await db.from("notifications").select("kind,slack_at").eq("task_id", linked.id));
+  assert.deepEqual(rows.filter((n) => n.slack_at).map((n) => n.kind).sort(), ["handoff", "question", "stalled"]);
+  const queue = ok(await db.from("linear_outbox").select("kind").eq("task_id", linked.id));
+  assert.deepEqual(queue.map((r) => r.kind).sort(), ["handback", "question"]);
+});
+
 test("Slack hears of the evening PR report once, with its link", async () => {
   const cron = () => fetch(`${BASE}/__scheduled`).then((r) => r.text());
   const item = (number, extra) => ({ repo: "acme/app", number, url: `https://github.com/acme/app/pull/${number}`, title: `Change <${number}>`, base: "staging", task: null, ...extra });
