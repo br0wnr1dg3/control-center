@@ -851,3 +851,24 @@ test("closing the work's Linear issue is what sends the follow-up, whatever the 
   assert.match((await db(`task_comments?task_id=eq.${byHand.id}&select=body`))[0].body, /^The work for this thread has been merged into production's branch \(PR #91\)\. ENG-5 was closed in Linear\./);
   assert.match((await db(`task_comments?task_id=eq.${related.id}&select=body`))[0].body, /^ENG-6 was closed in Linear\./);
 });
+
+test("support report includes older staging blockers, even after a quiet weekday", async () => {
+  await dailyProject();
+  const name = `digest-${stamp}`;
+  await db("repos", { method: "POST", body: { team_id: team.id, name, github_url: `https://github.com/acme/${name}`, path: "/tmp/example" } });
+  await db("support_inboxes", { method: "POST", body: { team_id: team.id, inbox_id: name+"@example.test", linear_team: "CGS" } });
+  const day = nextThursday();
+  const quiet = { me, config, repoPrs: async () => ({ defaultBranch:"main", merged:[], open:[] }) };
+  const [empty] = await runner.writeDailyReports({ ...quiet, now: at(day, 18) });
+  assert.deepEqual(empty.items, []);
+  assert.deepEqual(await runner.writeDailyReports({ ...quiet, now: at(day, 19) }), []);
+  assert.deepEqual(await runner.writeDailyReports({ ...quiet, now: at(day+2, 18) }), []);
+  const repoPrs = async slug => {
+    if (slug !== "acme/"+name) return quiet.repoPrs();
+    const pr = {number:7,url:`https://github.com/${slug}/pull/7`,title:"Conflict",author:{login:"owner"},
+      createdAt:"2020-01-01T00:00:00Z", baseRefName:"staging",mergeable:"CONFLICTING",reviewDecision:"CHANGES_REQUESTED"};
+    return {defaultBranch:"main",merged:[],open:[pr,{...pr,number:8,author:{login:"peer"}},{...pr,number:9,baseRefName:"main"}]};
+  };
+  const [fri] = await runner.writeDailyReports({ ...quiet, repoPrs, now: at(day+1,18) });
+  assert.deepEqual(fri.items.map(i=>[i.number,i.conflict,i.review]),[[7,true,"CHANGES_REQUESTED"]]);
+});

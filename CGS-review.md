@@ -8,7 +8,9 @@ Open the [shared Linear board](https://linear.app/the-residence/team/CGS/all). S
 | 11 AM | Waqqas | Testing, outstanding work and customer replies |
 | 5 PM | Chris | Engineering approvals, email approvals and unresolved requests |
 
-Slack posts only at the three weekday check-ins above, and only if a support email needs attention. **Review and send** links to unsent drafts in AgentMail. **Needs your input** lists emails the agent could not classify or has a question about. Open the ticket number to respond in Linear. Keep checking the board for testing, engineering approvals and other work even when Slack is quiet.
+Support email reminders appear in Slack at the three weekday check-ins above, and only if a support email needs attention. **Review and send** links to unsent drafts in AgentMail. **Needs your input** lists emails the agent could not classify or has a question about. Open the ticket number to respond in Linear. Keep checking the board for testing, engineering approvals and other work even when Slack is quiet.
+
+After the 6 PM Pacific weekday PR sweep, the same channel gets one staging report. Check **Needs intervention** for blockers and PRs still awaiting a decision. **Checks in progress** can wait. **Merged** means the change reached staging. Verify production separately before telling a customer it is live.
 
 ## What does the ticket need?
 

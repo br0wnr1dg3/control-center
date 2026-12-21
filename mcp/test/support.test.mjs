@@ -793,3 +793,46 @@ test("Linear pauses and closures survive webhooks, suppress drafting, and never 
   assert.equal((await state()).kind,"agent");
   assert.equal(mail.sends.length,sends);
 });
+
+test("the support webhook gets one weekday staging summary with no merge token", async () => {
+  const { build } = await import("esbuild");
+  const { mkdtemp, writeFile, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const folder = await mkdtemp(tmpdir()+"/staging-summary-");
+  const bundle = await build({
+    stdin: { contents: 'export { announceReports } from "./pr-report"; export { slackDestinations } from "./slack";',
+      resolveDir: new URL("../src/", import.meta.url).pathname },
+    platform:"node", bundle:true, format:"cjs", write:false,
+  });
+  const output = folder+"/test.cjs";
+  await writeFile(output, bundle.outputFiles[0].text);
+  const { announceReports, slackDestinations } = (await import(output)).default;
+  await rm(folder, { recursive:true });
+  ok(await db.from("support_inboxes").update({linear_team:"CGS"}).eq("inbox_id", INBOX));
+  const env = { SUPABASE_URL: DB_URL, SUPABASE_SERVICE_ROLE_KEY: KEY,
+    SLACK_WEBHOOKS: JSON.stringify({"*":"http://localhost:8799/slack"}) };
+  const {urls, staging} = await slackDestinations(env);
+  assert.equal(urls["*"], "");
+  const post = now => announceReports(env, urls, staging, new Date(now));
+  const item = (number, extra) => ({number, title:"Change "+number, url:"https://github.com/acme/app/pull/"+number,
+    repo:"acme/app", base:"staging", state:"open", ...extra});
+  const report = (day, items=[]) => db.from("pr_reports").insert({team_id:team.id,day,items}).select().single().then(ok);
+  slack.length = 0;
+  const friday = await report("2030-01-18", [item(1,{state:"merged"}),item(2,{conflict:true,checks:"failing"}),
+    item(3,{checks:"running"}),item(4,{draft:true}),item(5,{base:"main"}),item(6,{review:"CHANGES_REQUESTED"})]);
+  await post("2030-01-19T02:10:00Z");
+  await post("2030-01-19T02:11:00Z");
+  assert.equal(slack.length, 1);
+  assert.match(slack[0], /Needs intervention \(2\).*\n.*#2.*conflicts.*failing checks.*\n.*#6.*requested changes/);
+  assert.match(slack[0], /Checks in progress \(1\).*\n.*#3/);
+  assert.match(slack[0], /Merged \(1\).*\n.*#1/);
+  assert.doesNotMatch(slack[0], /#4|#5|\/prs\//);
+  assert.ok(!slack[0].includes(friday.token));
+  await report("2030-01-19");
+  await post("2030-01-20T02:00:00Z");
+  assert.equal(slack.length, 1);
+  await report("2030-01-21");
+  await post("2030-01-22T02:00:00Z");
+  assert.equal(slack.length, 2);
+  assert.match(slack[1], /Needs intervention \(0\).*\n.*Merged \(0\)/);
+});

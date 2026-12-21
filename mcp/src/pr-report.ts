@@ -23,6 +23,8 @@ type Item = {
   state: "merged" | "open";
   merged_at?: string;
   draft?: boolean;
+  conflict?: boolean;
+  review?: string | null;
   checks?: "passing" | "failing" | "running" | "none";
   opened_at?: string;
   local?: string | null;
@@ -228,16 +230,53 @@ export function reportMessage(r: Claimed, publicUrl: string) {
   return { text: lines.join("\n"), unfurl_links: false };
 }
 
-export async function announceReports(env: SlackEnv & { PUBLIC_URL: string }, urls: Record<string, string>) {
+// A GitHub link is enough here. The report page's token grants merge access.
+export function stagingMessage(r: Claimed, notes: string | null) {
+  const staging = r.items.filter(i => i.base === "staging");
+  const merged = staging.filter(i => i.state === "merged");
+  const action: string[] = [], waiting: string[] = [];
+  for (const i of staging) {
+    if (i.state !== "open" || i.draft) continue;
+    const reasons = [];
+    if (i.conflict) reasons.push("resolve merge conflicts");
+    if (i.review === "CHANGES_REQUESTED") reasons.push("address requested changes");
+    if (i.review === "REVIEW_REQUIRED") reasons.push("get approval");
+    if (i.checks === "failing") reasons.push("fix failing checks");
+    if (reasons.length) action.push(line(i, reasons));
+    else if (i.checks === "running") waiting.push(line(i, ["checks running"]));
+    else action.push(line(i, [CHECKS[i.checks ?? "none"], "review before merging"]));
+  }
+  const lines = [`*Staging PRs* · ${slackEscape(r.team_name)} · ${r.day}`];
+  if (notes?.startsWith("Could not check ")) lines.push("*Incomplete report* · " + slackEscape(notes.split("\n")[0]));
+  if (notes?.includes("The evening review was still running")) lines.push("Review still running at cutoff.");
+  lines.push(`*Needs intervention (${action.length})*`, ...action);
+  if (waiting.length) lines.push(`*Checks in progress (${waiting.length})*`, ...waiting);
+  lines.push(`*Merged (${merged.length})*`, ...merged.map(i => line(i)));
+  return { text: lines.join("\n"), unfurl_links: false };
+}
+
+export async function announceReports(env: SlackEnv & { PUBLIC_URL: string }, urls: Record<string, string>,
+  staging: Map<string, string>, now: Date) {
   if (!Object.keys(urls).length) return 0;
-  const { data, error } = await database(env as unknown as ReviewEnv).rpc("claim_pr_reports", { p_limit: 5 });
+  const db = database(env as unknown as ReviewEnv);
+  const { data, error } = await db.rpc("claim_pr_reports", { p_limit: 5 });
   if (error) {
     console.error("slack: claiming PR reports failed:", error.message);
     return 0;
   }
   let sent = 0;
   for (const r of (data ?? []) as Claimed[]) {
-    const url = urls[r.team_key.toLowerCase()] ?? urls["*"];
+    const key = r.team_key.toLowerCase();
+    const channel = staging.get(key);
+    if (channel) {
+      const today = now.toLocaleDateString("en-CA", { timeZone: "America/Los_Angeles" });
+      if (r.day !== today || [0, 6].includes(new Date(today + "T12:00Z").getUTCDay())) continue;
+      const notes = await db.from("pr_reports").select("notes").eq("id", r.id).single();
+      const message = stagingMessage(r, notes.error ? "Could not check review status" : notes.data.notes);
+      if (await postToSlack(channel, message, `staging report ${r.id}`)) sent++;
+      continue;
+    }
+    const url = urls[key] ?? urls["*"];
     if (!url) continue;
     if (await postToSlack(url, reportMessage(r, env.PUBLIC_URL), `PR report ${r.id}`)) sent++;
   }

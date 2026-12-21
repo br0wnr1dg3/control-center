@@ -9,7 +9,7 @@ import { handleReview, type ReviewEnv } from "./review";
 import { handleReviewList } from "./review-list";
 import { announceReports, handlePrReport } from "./pr-report";
 import { guarded, logThrown } from "./review-shared";
-import { announce, regularDestinations } from "./slack";
+import { announce, slackDestinations } from "./slack";
 import { spawnRecurringTasks } from "./recurring";
 import { checkMailReviews, checkSupportDrafts } from "./support";
 import { handleSupportDecide } from "./support-decide";
@@ -158,8 +158,8 @@ export default {
     // Recurring tasks first: the webhooks then tell other apps about the tasks they made in the same run.
     await spawnRecurringTasks(env, event.scheduledTime).catch((err) => console.error("recurring:", err.message));
     const now = new Date(event.scheduledTime);
-    const regular = regularDestinations(env).then(urls => Promise.allSettled([
-      announce(env, urls), announceReports(env, urls), announceSupportUpdates(env, urls, now),
+    const regular = slackDestinations(env).then(({ urls, staging }) => Promise.allSettled([
+      announce(env, urls), announceReports(env, urls, staging, now), announceSupportUpdates(env, urls, now),
     ])).then(results => {
       if (results.some(r => r.status === "rejected")) console.error("Slack announcement failed");
     }).catch(() => console.error("Slack routing unavailable"));

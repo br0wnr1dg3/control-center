@@ -1308,7 +1308,7 @@ export async function queueDailyReviews({ now = new Date(), prInfo = ghPr, repoP
 //
 // What the owner reads instead of asking: their own PRs in the team's repos that merged or were opened
 // since the last evening (prWindowStart) and are still open, whichever project their task is in. Other
-// people's PRs and older ones are left out: the report is about what the evening review did and could do. The Worker posts it to
+// people's PRs are excluded. CGS also sees older open non-draft staging PRs. The Worker posts it to
 // Slack and serves the page where "Merge it" queues a pr-review task (mcp/src/pr-report.ts).
 
 const reported = new Map(); // team id -> the day its report was settled on this machine
@@ -1329,7 +1329,7 @@ export function checksOf(rollup) {
 async function ghRepoPrs(slug, since) {
   const json = async (args) => JSON.parse((await run("gh", args)).stdout);
   const [open, merged, repo] = await Promise.all([
-    json(["pr", "list", "-R", slug, "--state", "open", "--limit", "100", "--json", "number,title,url,baseRefName,isDraft,createdAt,author,statusCheckRollup"]),
+    json(["pr", "list", "-R", slug, "--state", "open", "--limit", "100", "--json", "number,title,url,baseRefName,isDraft,createdAt,author,statusCheckRollup,mergeable,reviewDecision"]),
     json(["pr", "list", "-R", slug, "--state", "merged", "--limit", "100", "--search", `merged:>=${since}`, "--json", "number,title,url,baseRefName,mergedAt,author"]),
     json(["repo", "view", slug, "--json", "defaultBranchRef"]),
   ]);
@@ -1367,7 +1367,11 @@ export async function writeDailyReports({ now = new Date(), repoPrs = ghRepoPrs,
     const reviewing = batch && ["ready", "in_progress"].includes(batch.status);
     if (reviewing && now.getHours() < config.dailyReviewHour + config.reportWaitHours) continue;
 
-    const start = prWindowStart(now, config);
+    // The support team's weekday digest includes unresolved staging PRs even
+    // when they are too old for the automatic review. This never queues work.
+    const [support] = await db(`support_inboxes?team_id=eq.${teamId}&linear_team=eq.CGS&select=team_id&limit=1`);
+    const [last] = support ? await db(`pr_reports?team_id=eq.${teamId}&day=lt.${day}&order=day.desc&limit=1&select=created_at`) : [];
+    const start = last ? Date.parse(last.created_at) : prWindowStart(now, config);
     const since = new Date(start).toISOString().replace(/\.\d+Z$/, "Z");
     const linkedSince = new Date(now.getTime() - config.dailyReviewDays * 86400000).toISOString();
     const [[team], tasks, repos] = await Promise.all([
@@ -1377,6 +1381,7 @@ export async function writeDailyReports({ now = new Date(), repoPrs = ghRepoPrs,
     ]);
     const from = prTasks(tasks);
     const items = [];
+    const unavailable = [];
     const seen = new Set();
     for (const repo of prRepos(team, repos)) {
       const slug = ghSlug(repo.github_url);
@@ -1387,7 +1392,7 @@ export async function writeDailyReports({ now = new Date(), repoPrs = ghRepoPrs,
         const found = await repoPrs(slug, since);
         const { defaultBranch } = found;
         const merged = found.merged.filter((pr) => mine(pr, login));
-        const open = found.open.filter((pr) => mine(pr, login) && Date.parse(pr.createdAt) >= start);
+        const open = found.open.filter((pr) => mine(pr, login) && (Date.parse(pr.createdAt) >= start || (support && pr.baseRefName === "staging" && !pr.isDraft)));
         const common = (pr) => ({ repo: slug, number: pr.number, url: pr.url, title: pr.title, base: pr.baseRefName, task: from.get(pr.url.toLowerCase()) ?? null });
         for (const pr of merged) items.push({ ...common(pr), state: "merged", merged_at: pr.mergedAt });
         for (const pr of open) {
@@ -1396,6 +1401,8 @@ export async function writeDailyReports({ now = new Date(), repoPrs = ghRepoPrs,
             state: "open",
             draft: Boolean(pr.isDraft),
             checks: checksOf(pr.statusCheckRollup),
+            conflict: pr.mergeable === "CONFLICTING",
+            review: pr.reviewDecision || null,
             opened_at: pr.createdAt,
             local: repo.path ?? null,
             // Production branches are the owner's to merge, as in the evening review.
@@ -1403,18 +1410,23 @@ export async function writeDailyReports({ now = new Date(), repoPrs = ghRepoPrs,
           });
         }
       } catch (err) {
+        unavailable.push(slug);
         log(`pr report: couldn't read ${slug}: ${err.message.split("\n")[0]}`);
       }
     }
-    reported.set(teamId, day);
-    if (!items.length) continue; // nothing merged, nothing open: nothing to say
+    if (!items.length && !support) {
+      reported.set(teamId, day);
+      continue;
+    }
     let notes = null;
     if (batch) {
       const [done] = await db(`task_events?task_id=eq.${batch.id}&kind=eq.status&body=like.done:*&order=id.desc&limit=1&select=body`);
       notes = done ? done.body.replace(/^done:\s*/, "") : reviewing ? "The evening review was still running when this report was written." : null;
     }
+    if (unavailable.length) notes = ["Could not check " + unavailable.join(", "), notes].filter(Boolean).join("\n");
     try {
       const [report] = await db("pr_reports", { method: "POST", body: { team_id: teamId, day, items, notes } });
+      reported.set(teamId, day);
       written.push(report);
       log(`wrote the evening PR report for team ${teamId}: ${items.filter((i) => i.state === "merged").length} merged, ${items.filter((i) => i.state === "open").length} open`);
     } catch (err) {
